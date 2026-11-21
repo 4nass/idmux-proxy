@@ -94,3 +94,50 @@ func TestRotationKeepsSessionAndOriginalDeadline(t *testing.T) {
 		t.Fatalf("the active key alone could not route the updated account: %d", res.Code)
 	}
 }
+
+func TestExpiredAndRetiredCookiesAreClearedBeforeRouting(t *testing.T) {
+	idp := startLifecycleIDP(t)
+	key := []byte("01234567890123456789012345678901")
+	long := idp.replica(t, time.Hour, key)
+	short := idp.replica(t, time.Second, key)
+	retired := idp.replica(t, time.Hour, []byte("abcdefghijklmnopqrstuvwxyz123456"))
+	longCookie := issuedCookie(t, lifecycleRequest(long, http.MethodGet, "/login", nil))
+	shortCookie := issuedCookie(t, lifecycleRequest(short, http.MethodGet, "/login", nil))
+	// Both cookies were issued by the real proxy. Wait for one clock tick,
+	// then send them explicitly so the client's cookie jar cannot hide a bug.
+	time.Sleep(time.Until(shortCookie.Expires))
+	before := idp.calls.Load()
+	for _, tc := range []struct {
+		name   string
+		proxy  *Handler
+		cookie *http.Cookie
+	}{
+		{"expired", long, shortCookie},
+		{"retired key", retired, longCookie},
+		{"shorter local TTL", short, longCookie},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost} {
+				res := lifecycleRequest(tc.proxy, method, "/account", tc.cookie)
+				cookies := res.Result().Cookies()
+				if len(cookies) != 1 || cookies[0].Name != tc.cookie.Name || cookies[0].Value != "" ||
+					cookies[0].MaxAge >= 0 || !cookies[0].Expires.Before(time.Now()) ||
+					cookies[0].Path != "/" || cookies[0].Domain != "" || !cookies[0].HttpOnly ||
+					!cookies[0].Secure || cookies[0].SameSite != http.SameSiteLaxMode ||
+					res.Header().Get("Cache-Control") != "no-store" {
+					t.Fatalf("%s did not safely clear the cookie", method)
+				}
+				wantStatus, wantLocation := http.StatusSeeOther, "/account?authuser=new"
+				if method == http.MethodPost {
+					wantStatus, wantLocation = http.StatusBadRequest, ""
+				}
+				if res.Code != wantStatus || res.Header().Get("Location") != wantLocation {
+					t.Fatalf("%s recovery returned status %d or wrong location", method, res.Code)
+				}
+			}
+		})
+	}
+	if idp.calls.Load() != before {
+		t.Fatal("a rejected cookie reached the IdP")
+	}
+}

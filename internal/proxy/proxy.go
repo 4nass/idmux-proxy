@@ -191,7 +191,17 @@ func (h *Handler) readState(r *http.Request) (session.State, error) {
 	if err != nil {
 		return session.State{}, err
 	}
-	return h.sealer.Open(cookie.Value, h.cfg.MaxSessions)
+	state, err := h.sealer.Open(cookie.Value, h.cfg.MaxSessions)
+	if err != nil {
+		return session.State{}, err
+	}
+	// A tighter local policy also applies to cookies issued before a rollout.
+	deadline := time.Unix(state.IssuedAt, 0).Add(h.cfg.SessionTTL).Unix()
+	state.ExpiresAt = min(state.ExpiresAt, deadline)
+	if time.Now().Unix() >= state.ExpiresAt {
+		return session.State{}, errors.New("session lifetime exceeded")
+	}
+	return state, nil
 }
 
 func fallbackTarget(target session.Target, state session.State) (session.Target, bool) {
