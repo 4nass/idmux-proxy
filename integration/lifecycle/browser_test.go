@@ -60,7 +60,9 @@ func TestSessionLifecycleInChromium(t *testing.T) {
 	pin := sha256.Sum256(edge.Certificate().RawSubjectPublicKeyInfo)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "node", "browser.mjs", edge.URL, base64.StdEncoding.EncodeToString(pin[:]))
+	cmd := exec.CommandContext(ctx, "node", "browser.mjs")
+	cmd.Env = append(cmd.Environ(), "IDMUX_TEST_ORIGIN="+edge.URL,
+		"IDMUX_TEST_CERT_PIN="+base64.StdEncoding.EncodeToString(pin[:]))
 	cmd.WaitDelay = 2 * time.Second
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("browser test: %v\n%s", err, output)

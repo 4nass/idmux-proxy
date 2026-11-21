@@ -2,7 +2,11 @@ import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
 
-const [origin, certificatePin] = process.argv.slice(2);
+const { IDMUX_TEST_ORIGIN: origin, IDMUX_TEST_CERT_PIN: certificatePin } = process.env;
+const url = new URL(origin);
+assert.ok(url.origin === origin && url.protocol === 'https:' && ['127.0.0.1', '[::1]'].includes(url.hostname),
+  'expected the local HTTPS test server');
+assert.match(certificatePin, /^[A-Za-z0-9+/]{43}=$/);
 const browser = await chromium.launch({
   args: [`--ignore-certificate-errors-spki-list=${certificatePin}`],
 });
