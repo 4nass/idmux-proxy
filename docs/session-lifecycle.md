@@ -75,3 +75,21 @@ outage before it can promise immediate revocation.
 
 See the [key rotation runbook](operations.md#key-rotation) for a rolling
 deployment, rollback, or suspected key compromise.
+
+## Run the browser test
+
+Use Go from `go.mod` and Node.js 24. From the repository root on Linux:
+
+```sh
+(cd integration/lifecycle && npm ci --ignore-scripts && ./node_modules/.bin/playwright install --with-deps chromium)
+go test -race -tags=browser -count=1 -timeout=90s ./integration/lifecycle
+```
+
+The test starts the Go proxy and a test IdP on loopback. Chromium visits one
+HTTPS origin through three stages: the old key, both keys, and the new key
+alone. It checks that the account still works and its deadline has not moved.
+It also checks that a retired key or a shorter proxy TTL clears only the
+session cookie, and that Chromium drops a short-lived cookie on its own.
+
+The browser test runs in its own CI job. It does not need Docker, Keycloak,
+real accounts, or production keys. It tests cookie behavior, not OIDC login.
