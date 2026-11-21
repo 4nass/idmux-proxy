@@ -402,12 +402,9 @@ func (h *Handler) invalidCookieResponse(w http.ResponseWriter, r *http.Request) 
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		query := r.URL.Query()
 		query.Set("authuser", "new")
-		location := &url.URL{
-			Path:     r.URL.Path,
-			RawPath:  r.URL.RawPath,
-			RawQuery: query.Encode(),
-		}
-		http.Redirect(w, r, location.String(), http.StatusSeeOther)
+		// A query-only reference keeps the original origin and path.
+		w.Header().Set("Location", "?"+query.Encode())
+		w.WriteHeader(http.StatusSeeOther)
 		return
 	}
 	http.Error(w, "invalid session cookie", http.StatusBadRequest)

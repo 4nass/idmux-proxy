@@ -118,7 +118,7 @@ func TestExpiredAndRetiredCookiesAreClearedBeforeRouting(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost} {
-				res := lifecycleRequest(tc.proxy, method, "/account", tc.cookie)
+				res := lifecycleRequest(tc.proxy, method, "/account?view=list", tc.cookie)
 				cookies := res.Result().Cookies()
 				if len(cookies) != 1 || cookies[0].Name != tc.cookie.Name || cookies[0].Value != "" ||
 					cookies[0].MaxAge >= 0 || !cookies[0].Expires.Before(time.Now()) ||
@@ -127,7 +127,7 @@ func TestExpiredAndRetiredCookiesAreClearedBeforeRouting(t *testing.T) {
 					res.Header().Get("Cache-Control") != "no-store" {
 					t.Fatalf("%s did not safely clear the cookie", method)
 				}
-				wantStatus, wantLocation := http.StatusSeeOther, "/account?authuser=new"
+				wantStatus, wantLocation := http.StatusSeeOther, "?authuser=new&view=list"
 				if method == http.MethodPost {
 					wantStatus, wantLocation = http.StatusBadRequest, ""
 				}
