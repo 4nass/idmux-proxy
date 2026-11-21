@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -30,6 +31,9 @@ func startLifecycleIDP(t *testing.T) *lifecycleIDP {
 			}
 			if r.URL.Path == "/refresh" {
 				w.Header().Add("Set-Cookie", "idp=test-account; Path=/")
+			}
+			if r.URL.Path == "/large" {
+				w.Header().Add("Set-Cookie", "idp="+strings.Repeat("x", 3000)+"; Path=/")
 			}
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -99,11 +103,11 @@ func TestExpiredAndRetiredCookiesAreClearedBeforeRouting(t *testing.T) {
 	idp := startLifecycleIDP(t)
 	key := []byte("01234567890123456789012345678901")
 	long := idp.replica(t, time.Hour, key)
-	short := idp.replica(t, time.Second, key)
+	short := idp.replica(t, 2*time.Second, key)
 	retired := idp.replica(t, time.Hour, []byte("abcdefghijklmnopqrstuvwxyz123456"))
 	longCookie := issuedCookie(t, lifecycleRequest(long, http.MethodGet, "/login", nil))
 	shortCookie := issuedCookie(t, lifecycleRequest(short, http.MethodGet, "/login", nil))
-	// Both cookies were issued by the real proxy. Wait for one clock tick,
+	// Both cookies were issued by the real proxy. Wait for the short deadline,
 	// then send them explicitly so the client's cookie jar cannot hide a bug.
 	time.Sleep(time.Until(shortCookie.Expires))
 	before := idp.calls.Load()
@@ -139,5 +143,25 @@ func TestExpiredAndRetiredCookiesAreClearedBeforeRouting(t *testing.T) {
 	}
 	if idp.calls.Load() != before {
 		t.Fatal("a rejected cookie reached the IdP")
+	}
+}
+
+func TestCookieAndSlotLimitsKeepTheLastGoodCookie(t *testing.T) {
+	idp := startLifecycleIDP(t)
+	proxy := idp.replica(t, time.Hour, []byte("01234567890123456789012345678901"))
+	first := issuedCookie(t, lifecycleRequest(proxy, http.MethodGet, "/login", nil))
+	res := lifecycleRequest(proxy, http.MethodGet, "/large", first)
+	if res.Code != http.StatusBadGateway || len(res.Header().Values("Set-Cookie")) != 0 ||
+		res.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("an oversized update should fail without replacing the cookie")
+	}
+	if check := lifecycleRequest(proxy, http.MethodGet, "/account", first); check.Code != http.StatusNoContent {
+		t.Fatal("the previous account no longer works")
+	}
+	full := issuedCookie(t, lifecycleRequest(proxy, http.MethodGet, "/login?authuser=new", first))
+	before := idp.calls.Load()
+	res = lifecycleRequest(proxy, http.MethodGet, "/login?authuser=new", full)
+	if res.Code != http.StatusBadRequest || idp.calls.Load() != before || len(res.Header().Values("Set-Cookie")) != 0 {
+		t.Fatal("a full cookie should stop a new login before it reaches the IdP")
 	}
 }
