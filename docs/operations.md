@@ -38,14 +38,15 @@ use the same session policy and have clocks that agree.
    TTL it issued, plus the allowed clock difference between replicas. If a
    rollback writes with A again, restart the wait.
 4. Remove A from all read lists. A browser that still sends an A cookie must
-   sign in again. Cookies already written with B keep their original deadline.
+   start a fresh session. Cookies already written with B keep their original
+   deadline.
 
 During a normal rollback, keep both keys readable while either writer can
 still serve traffic. Never roll back to A alone after B has written cookies.
 
 If A may be compromised, skip the grace period. Switch to B and remove A
 from every serving replica, draining any replica that still accepts A. Expect
-users with A cookies to sign in again. This does not revoke IdP sessions,
+users with A cookies to need a fresh session. This does not revoke IdP sessions,
 tokens, or cookies already written with B. Use the IdP's own incident process
 to revoke affected sessions and tokens.
 

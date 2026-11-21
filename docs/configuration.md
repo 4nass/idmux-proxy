@@ -15,10 +15,10 @@ decode to exactly 32 bytes.
 | `IDMUX_COOKIE_NAME` | `KEYCLOAK_IDENTITY` | Native IdP session cookie name. |
 | `IDMUX_SESSION_COOKIE_NAME` | `IDMUX_SESSION` | Encrypted browser cookie name. |
 | `IDMUX_ENCRYPTION_KEY` | required | Active AES-256 key in base64. |
-| `IDMUX_ENCRYPTION_KEY_PREVIOUS` | empty | Old base64 keys during rotation. |
+| `IDMUX_ENCRYPTION_KEY_PREVIOUS` | empty | Comma-separated base64 keys for reading cookies during rotation. |
 | `IDMUX_COOKIE_SECURE` | `true` | Use `Secure` on the browser cookie. |
 | `IDMUX_COOKIE_SAMESITE` | `lax` | `lax`, `strict`, or `none`. |
-| `IDMUX_SESSION_TTL` | `12h` | Maximum age of session state. |
+| `IDMUX_SESSION_TTL` | `12h` | Absolute lifetime of the whole cookie, in whole seconds (at least 1s). |
 | `IDMUX_MAX_SESSIONS` | `8` | Maximum number of session slots, from 1 to 32. |
 | `IDMUX_LOGOUT_PATH_PREFIX` | IdP logout path | Path used for targeted logout. |
 | `IDMUX_CONTROL_PATH_PREFIX` | `/__idmux` | Path for health and session endpoints. |
@@ -35,6 +35,6 @@ token, cookie, or real user data in Git.
 
 ## Key rotation
 
-Put the new key in `IDMUX_ENCRYPTION_KEY` and the old key in
-`IDMUX_ENCRYPTION_KEY_PREVIOUS`. Run all replicas with the same key list.
-Remove the old key after all old cookies have expired.
+Use the [key rotation runbook](operations.md#key-rotation) before changing
+keys on a live deployment. See the [cookie lifecycle](session-lifecycle.md)
+for the replay window, size limits, and what happens when a key is removed.

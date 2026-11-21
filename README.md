@@ -39,10 +39,10 @@ The `docs/` folder contains technical notes that belong with the source code.
 - Account list requests use `Origin` and `Referer` checks when those headers are present.
 - IdP `Clear-Site-Data` responses are not allowed to clear every local session.
 
-The proxy is stateless, so an encrypted cookie can be replayed until it expires.
-Use a short session lifetime, rotate the encryption key with a planned migration,
-and put the proxy behind normal TLS and network controls. A future state backend
-can add server-side revocation without changing the HTTP routing model.
+A copy of the cookie can be used until its original deadline if the IdP
+session is still valid and the proxy still accepts its key. Logout in one
+browser cannot erase a copy. See the [cookie lifecycle and threat model](docs/session-lifecycle.md)
+and the [key rotation runbook](docs/operations.md#key-rotation).
 
 ## Quick start
 

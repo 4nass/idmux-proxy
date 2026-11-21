@@ -16,6 +16,9 @@ errors, key rotation, and concurrent requests.
 - Every proxy-issued session cookie is `HttpOnly`, `Secure`, `SameSite=Lax` or
   `Strict`, and `Path=/`.
 - Previous encryption keys may decrypt old cookies during planned rotation.
+- Only the active key writes cookies. No state change can extend the original
+  deadline. The proxy rejects expired cookies and cookies with retired keys
+  before routing. See the [replay threat model](session-lifecycle.md#threat-model-replay-and-revocation).
 
 ## Routing and isolation
 
