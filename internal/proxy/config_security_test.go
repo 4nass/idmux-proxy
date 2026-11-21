@@ -83,6 +83,24 @@ func TestNewNormalizesDefaultSameSite(t *testing.T) {
 	}
 }
 
+func TestNewRejectsUnsupportedSessionLimits(t *testing.T) {
+	upstream := &url.URL{Scheme: "https", Host: "idp.example.test"}
+	for _, tc := range []struct {
+		ttl   time.Duration
+		slots int
+	}{
+		{time.Millisecond, 8},
+		{1500 * time.Millisecond, 8},
+		{time.Hour, 33},
+	} {
+		cfg := secureTestConfig()
+		cfg.SessionTTL, cfg.MaxSessions = tc.ttl, tc.slots
+		if _, err := New(upstream, cfg); err == nil {
+			t.Errorf("accepted TTL %v and %d slots", tc.ttl, tc.slots)
+		}
+	}
+}
+
 func secureTestConfig() Config {
 	return Config{
 		IDPCookieName:     "idp",

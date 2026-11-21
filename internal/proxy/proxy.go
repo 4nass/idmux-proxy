@@ -78,11 +78,8 @@ func New(upstream *url.URL, cfg Config) (*Handler, error) {
 		return nil, errors.New("cookie SameSite=none requires secure cookies")
 	}
 	cfg.CookieSameSite = sameSite
-	if cfg.MaxSessions < 1 {
-		return nil, errors.New("maximum session count must be positive")
-	}
-	if cfg.SessionTTL <= 0 {
-		return nil, errors.New("session lifetime must be positive")
+	if err := session.ValidateLimits(cfg.SessionTTL, cfg.MaxSessions); err != nil {
+		return nil, err
 	}
 	sealer, err := session.NewSealer(cfg.CookieKeys...)
 	if err != nil {
