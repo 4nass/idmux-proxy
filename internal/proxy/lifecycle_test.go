@@ -88,6 +88,7 @@ func TestRotationKeepsSessionAndOriginalDeadline(t *testing.T) {
 	idp := startLifecycleIDP(t, nil)
 	oldKey, newKey := []byte("01234567890123456789012345678901"), []byte("abcdefghijklmnopqrstuvwxyz123456")
 	old := idp.replica(t, time.Hour, oldKey)
+	prepared := idp.replica(t, time.Hour, oldKey, newKey)
 	rotating := idp.replica(t, 2*time.Hour, newKey, oldKey)
 	retired := idp.replica(t, 2*time.Hour, newKey)
 
@@ -102,6 +103,9 @@ func TestRotationKeepsSessionAndOriginalDeadline(t *testing.T) {
 	}
 	if res := lifecycleRequest(retired, http.MethodGet, "/account", next); res.Code != http.StatusNoContent {
 		t.Fatalf("the active key alone could not route the updated account: %d", res.Code)
+	}
+	if res := lifecycleRequest(prepared, http.MethodGet, "/account", next); res.Code != http.StatusNoContent {
+		t.Fatal("a prepared replica must read the new writer's cookie during rollout")
 	}
 }
 

@@ -1,18 +1,19 @@
 package config
 
 import (
+	"bytes"
 	"encoding/base64"
 	"os"
 	"testing"
 )
 
 func TestLoadUsesPrefixedEnvironmentAndPreviousKeys(t *testing.T) {
-	active := base64.StdEncoding.EncodeToString([]byte("01234567890123456789012345678901"))
-	previous := base64.StdEncoding.EncodeToString([]byte("abcdefghijklmnopqrstuvwxyz123456"))
+	active := []byte("01234567890123456789012345678901")
+	previous := []byte("abcdefghijklmnopqrstuvwxyz123456")
 	t.Setenv("IDMUX_ENV", "production")
 	t.Setenv("IDMUX_UPSTREAM_URL", "https://idp.example.test")
-	t.Setenv("IDMUX_ENCRYPTION_KEY", active)
-	t.Setenv("IDMUX_ENCRYPTION_KEY_PREVIOUS", previous)
+	t.Setenv("IDMUX_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString(active))
+	t.Setenv("IDMUX_ENCRYPTION_KEY_PREVIOUS", base64.StdEncoding.EncodeToString(previous))
 	t.Setenv("IDMUX_COOKIE_SECURE", "true")
 
 	cfg, err := Load()
@@ -20,7 +21,10 @@ func TestLoadUsesPrefixedEnvironmentAndPreviousKeys(t *testing.T) {
 		t.Fatalf("load config: %v", err)
 	}
 	if cfg.ListenAddr != ":9000" || cfg.SessionCookieName != "IDMUX_SESSION" || len(cfg.CookieKeys) != 2 {
-		t.Fatalf("unexpected config: %+v", cfg)
+		t.Fatal("unexpected listen address, cookie name, or key count")
+	}
+	if !bytes.Equal(cfg.CookieKeys[0], active) || !bytes.Equal(cfg.CookieKeys[1], previous) {
+		t.Fatal("the active encryption key must come before the read keys")
 	}
 }
 
