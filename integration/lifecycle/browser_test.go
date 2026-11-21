@@ -42,6 +42,7 @@ func TestSessionLifecycleInChromium(t *testing.T) {
 		{"/old", [][]byte{oldKey}, time.Minute},
 		{"/overlap", [][]byte{newKey, oldKey}, time.Hour},
 		{"/current", [][]byte{newKey}, time.Hour},
+		{"/short", [][]byte{oldKey}, 3 * time.Second},
 	} {
 		h, err := proxy.New(upstream, proxy.Config{
 			IDPCookieName: "idp", SessionCookieName: "IDMUX_SESSION",
@@ -77,6 +78,12 @@ func testAccount(w http.ResponseWriter, r *http.Request) {
 	fresh := len(native) == 0 && r.URL.Query().Get("authuser") == "new"
 	switch {
 	case r.URL.Path == "/login" && fresh, r.URL.Path == "/refresh" && signedIn:
+		if fresh {
+			http.SetCookie(w, &http.Cookie{
+				Name: "preference", Value: "compact", Path: "/", Secure: true,
+				HttpOnly: true, SameSite: http.SameSiteLaxMode,
+			})
+		}
 		http.SetCookie(w, &http.Cookie{
 			Name: "idp", Value: "demo-session", Path: "/", Secure: true,
 			HttpOnly: true, SameSite: http.SameSiteLaxMode,
