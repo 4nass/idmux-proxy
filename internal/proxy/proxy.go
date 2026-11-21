@@ -274,17 +274,19 @@ func (h *Handler) modifyResponse(response *http.Response) error {
 		response.Header.Del("Clear-Site-Data")
 	}
 	if changed {
-		if state.ActiveCount() == 0 {
+		now := time.Now().Unix()
+		if state.ActiveCount() == 0 || (state.ExpiresAt != 0 && state.ExpiresAt <= now) {
 			outgoing = append(outgoing, h.expireCookie().String())
 		} else {
-			now := time.Now()
-			state.IssuedAt = now.Unix()
-			state.ExpiresAt = now.Add(h.cfg.SessionTTL).Unix()
+			if state.IssuedAt == 0 {
+				state.IssuedAt = now
+				state.ExpiresAt = now + int64(h.cfg.SessionTTL/time.Second)
+			}
 			value, err := h.sealer.Seal(state)
 			if err != nil {
 				return fmt.Errorf("seal session state: %w", err)
 			}
-			outgoing = append(outgoing, h.sessionCookie(value, now).String())
+			outgoing = append(outgoing, h.sessionCookie(value, state.ExpiresAt, now).String())
 		}
 	}
 	response.Header.Del("Set-Cookie")
@@ -404,7 +406,7 @@ func (h *Handler) invalidCookieResponse(w http.ResponseWriter, r *http.Request) 
 	http.Error(w, "invalid session cookie", http.StatusBadRequest)
 }
 
-func (h *Handler) sessionCookie(value string, now time.Time) *http.Cookie {
+func (h *Handler) sessionCookie(value string, expiresAt, now int64) *http.Cookie {
 	cookie := &http.Cookie{ // #nosec G124 -- CookieSecure is disabled only for development over plain HTTP; production config rejects it.
 		Name:     h.cfg.SessionCookieName,
 		Value:    value,
@@ -412,8 +414,8 @@ func (h *Handler) sessionCookie(value string, now time.Time) *http.Cookie {
 		HttpOnly: true,
 		Secure:   true,
 		SameSite: http.SameSiteLaxMode,
-		Expires:  now.Add(h.cfg.SessionTTL),
-		MaxAge:   int(h.cfg.SessionTTL.Seconds()),
+		Expires:  time.Unix(expiresAt, 0).UTC(),
+		MaxAge:   int(expiresAt - now),
 	}
 	if !h.cfg.CookieSecure {
 		cookie.Secure = false
