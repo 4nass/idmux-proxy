@@ -35,7 +35,10 @@ type Handler struct {
 	sealer *session.Sealer
 	proxy  *httputil.ReverseProxy
 	logger *slog.Logger
+	now    func() time.Time
 }
+
+var errExpiredInFlight = errors.New("session expired during the upstream request")
 
 type requestState struct {
 	state   session.State
@@ -90,7 +93,7 @@ func New(upstream *url.URL, cfg Config) (*Handler, error) {
 		logger = slog.Default()
 	}
 
-	h := &Handler{cfg: cfg, sealer: sealer, logger: logger}
+	h := &Handler{cfg: cfg, sealer: sealer, logger: logger, now: time.Now}
 	reverseProxy := &httputil.ReverseProxy{}
 	reverseProxy.Rewrite = func(proxyRequest *httputil.ProxyRequest) {
 		proxyRequest.SetURL(upstream)
@@ -122,7 +125,11 @@ func New(upstream *url.URL, cfg Config) (*Handler, error) {
 		removeSensitiveBoundaryHeaders(req.Header)
 	}
 	reverseProxy.ModifyResponse = h.modifyResponse
-	reverseProxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, _ error) {
+	reverseProxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		if errors.Is(err, errExpiredInFlight) {
+			writeSafeError(w, http.StatusConflict, "session expired during this request")
+			return
+		}
 		h.logger.Error("upstream request failed", "path", safeRequestPath(r))
 		writeSafeError(w, http.StatusBadGateway, "upstream request failed")
 	}
@@ -188,17 +195,7 @@ func (h *Handler) readState(r *http.Request) (session.State, error) {
 	if err != nil {
 		return session.State{}, err
 	}
-	state, err := h.sealer.Open(cookie.Value, h.cfg.MaxSessions)
-	if err != nil {
-		return session.State{}, err
-	}
-	// A tighter local policy also applies to cookies issued before a rollout.
-	deadline := time.Unix(state.IssuedAt, 0).Add(h.cfg.SessionTTL).Unix()
-	state.ExpiresAt = min(state.ExpiresAt, deadline)
-	if time.Now().Unix() >= state.ExpiresAt {
-		return session.State{}, errors.New("session lifetime exceeded")
-	}
-	return state, nil
+	return h.sealer.Open(cookie.Value, h.cfg.MaxSessions, h.cfg.SessionTTL, h.now())
 }
 
 func fallbackTarget(target session.Target, state session.State) (session.Target, bool) {
@@ -284,19 +281,23 @@ func (h *Handler) modifyResponse(response *http.Response) error {
 		response.Header.Del("Clear-Site-Data")
 	}
 	if changed {
-		now := time.Now().Unix()
-		if state.ActiveCount() == 0 || (state.ExpiresAt != 0 && state.ExpiresAt <= now) {
+		now := h.now()
+		if state.ExpiresAt != 0 && state.ExpiresAt <= now.Unix() {
+			// A newer login may already own this browser cookie.
+			return errExpiredInFlight
+		}
+		if state.ActiveCount() == 0 {
 			outgoing = append(outgoing, h.expireCookie().String())
 		} else {
 			if state.IssuedAt == 0 {
-				state.IssuedAt = now
-				state.ExpiresAt = now + int64(h.cfg.SessionTTL/time.Second)
+				state.IssuedAt = now.Unix()
+				state.ExpiresAt = now.Add(h.cfg.SessionTTL).Unix()
 			}
-			value, err := h.sealer.Seal(state)
+			value, err := h.sealer.Seal(state, now)
 			if err != nil {
 				return fmt.Errorf("seal session state: %w", err)
 			}
-			outgoing = append(outgoing, h.sessionCookie(value, state.ExpiresAt, now).String())
+			outgoing = append(outgoing, h.sessionCookie(value, state.ExpiresAt, now.Unix()).String())
 		}
 	}
 	response.Header.Del("Set-Cookie")

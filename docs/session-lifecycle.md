@@ -15,6 +15,11 @@ cookies, measured from their issue time. A longer TTL does not extend a
 stored deadline. A replica rejects an issue time ahead of its clock. Keep
 replica clocks in sync and use the same TTL on every replica.
 
+Lowering the TTL does not change copies already held by browsers. If a
+replica later raises its TTL, an unchanged copy can work again until its
+original deadline. A cookie rewritten under the shorter TTL keeps that
+shorter deadline. To revoke access now, use the IdP.
+
 When upgrading from a version that renewed the TTL on writes, an existing
 cookie keeps its last recorded issue time and deadline. The proxy cannot
 recover the first login time from that cookie. Finish upgrading all replicas
@@ -29,6 +34,11 @@ are not sent twice. Both responses clear the composite cookie and use
 `Cache-Control: no-store`. A fresh IdMux session may use an existing IdP
 login; the proxy does not force a password prompt. Health and readiness
 probes do not use cookies.
+
+A request can reach the IdP just before expiry. If its response would change
+the cookie after the deadline, the proxy returns 409 without a redirect or
+`Set-Cookie`. A late response must not erase a newer login in another tab.
+The IdP may already have processed the request. Do not retry a form blindly.
 
 The proxy sends `Cache-Control: no-store` when a response uses a selected
 session or sets or clears the composite cookie. Do not configure an edge

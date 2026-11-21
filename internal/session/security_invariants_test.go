@@ -97,21 +97,21 @@ func TestSealerRejectsExpiredCookie(t *testing.T) {
 	state.ExpiresAt = time.Now().Add(-time.Minute).Unix()
 	value := sealInvariantPayload(t, sealer, state)
 
-	if _, err := sealer.Open(value, 4); err == nil {
+	if _, err := sealer.Open(value, 4, time.Hour, time.Now()); err == nil {
 		t.Fatal("expected expired cookie to be rejected")
 	}
 }
 
 func TestSealerRejectsOversizedCookie(t *testing.T) {
 	sealer := newInvariantTestSealer(t)
-	if _, err := sealer.Open(strings.Repeat("A", defaultCookieBytes+1), 4); err == nil {
+	if _, err := sealer.Open(strings.Repeat("A", defaultCookieBytes+1), 4, time.Hour, time.Now()); err == nil {
 		t.Fatal("expected oversized cookie to be rejected")
 	}
 }
 
 func TestSealerRejectsTrailingPayload(t *testing.T) {
 	sealer := newInvariantTestSealer(t)
-	state := NewState()
+	state := cookieTestState()
 	payload, err := json.Marshal(state)
 	if err != nil {
 		t.Fatalf("marshal state: %v", err)
@@ -119,7 +119,7 @@ func TestSealerRejectsTrailingPayload(t *testing.T) {
 	payload = append(payload, []byte(" trailing-data")...)
 	value := sealInvariantPayloadBytes(t, sealer, payload)
 
-	if _, err := sealer.Open(value, 4); err == nil {
+	if _, err := sealer.Open(value, 4, time.Hour, time.Now()); err == nil {
 		t.Fatal("expected trailing payload to be rejected")
 	}
 }

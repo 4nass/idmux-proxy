@@ -49,16 +49,15 @@ func NewSealer(keys ...[]byte) (*Sealer, error) {
 	}, nil
 }
 
-func validateCookieState(state State, maxSessions int) error {
-	now := time.Now()
+func validateCookieState(state State, maxSessions int, now time.Time) error {
 	if state.IssuedAt <= 0 || state.IssuedAt > now.Unix() || state.ExpiresAt <= state.IssuedAt {
 		return errors.New("session cookie has an invalid lifetime")
 	}
 	return state.Validate(maxSessions, now)
 }
 
-func (s *Sealer) Seal(state State) (string, error) {
-	if err := validateCookieState(state, 0); err != nil {
+func (s *Sealer) Seal(state State, now time.Time) (string, error) {
+	if err := validateCookieState(state, 0, now); err != nil {
 		return "", fmt.Errorf("validate state before sealing: %w", err)
 	}
 	plaintext, err := json.Marshal(state)
@@ -77,7 +76,7 @@ func (s *Sealer) Seal(state State) (string, error) {
 	return value, nil
 }
 
-func (s *Sealer) Open(value string, maxSessions int) (State, error) {
+func (s *Sealer) Open(value string, maxSessions int, ttl time.Duration, now time.Time) (State, error) {
 	if value == "" || len(value) > s.maxCookieLen {
 		return State{}, errors.New("session cookie has an invalid size")
 	}
@@ -105,7 +104,9 @@ func (s *Sealer) Open(value string, maxSessions int) (State, error) {
 		if err := decoder.Decode(&trailing); err != io.EOF {
 			return State{}, errors.New("session cookie payload has trailing data")
 		}
-		if err := validateCookieState(state, maxSessions); err != nil {
+		// A shorter local policy applies to cookies issued before a rollout.
+		state.ExpiresAt = min(state.ExpiresAt, time.Unix(state.IssuedAt, 0).Add(ttl).Unix())
+		if err := validateCookieState(state, maxSessions, now); err != nil {
 			return State{}, fmt.Errorf("validate session cookie: %w", err)
 		}
 		return state, nil

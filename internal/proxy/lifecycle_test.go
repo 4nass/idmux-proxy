@@ -15,7 +15,7 @@ type lifecycleIDP struct {
 	calls atomic.Int32
 }
 
-func startLifecycleIDP(t *testing.T) *lifecycleIDP {
+func startLifecycleIDP(t *testing.T, beforeRefresh func()) *lifecycleIDP {
 	t.Helper()
 	idp := &lifecycleIDP{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -33,6 +33,9 @@ func startLifecycleIDP(t *testing.T) *lifecycleIDP {
 				return
 			}
 			if r.URL.Path == "/refresh" {
+				if beforeRefresh != nil {
+					beforeRefresh()
+				}
 				w.Header().Add("Set-Cookie", "idp=test-account; Path=/")
 			}
 			if r.URL.Path == "/large" {
@@ -82,7 +85,7 @@ func issuedCookie(t *testing.T, res *httptest.ResponseRecorder) *http.Cookie {
 }
 
 func TestRotationKeepsSessionAndOriginalDeadline(t *testing.T) {
-	idp := startLifecycleIDP(t)
+	idp := startLifecycleIDP(t, nil)
 	oldKey, newKey := []byte("01234567890123456789012345678901"), []byte("abcdefghijklmnopqrstuvwxyz123456")
 	old := idp.replica(t, time.Hour, oldKey)
 	rotating := idp.replica(t, 2*time.Hour, newKey, oldKey)
@@ -103,16 +106,19 @@ func TestRotationKeepsSessionAndOriginalDeadline(t *testing.T) {
 }
 
 func TestExpiredAndRetiredCookiesAreClearedBeforeRouting(t *testing.T) {
-	idp := startLifecycleIDP(t)
+	idp := startLifecycleIDP(t, nil)
 	key := []byte("01234567890123456789012345678901")
 	long := idp.replica(t, time.Hour, key)
 	short := idp.replica(t, 2*time.Second, key)
 	retired := idp.replica(t, time.Hour, []byte("abcdefghijklmnopqrstuvwxyz123456"))
+	now := time.Unix(1800000000, 0)
+	for _, h := range []*Handler{long, short, retired} {
+		h.now = func() time.Time { return now }
+	}
 	longCookie := issuedCookie(t, lifecycleRequest(long, http.MethodGet, "/login", nil))
 	shortCookie := issuedCookie(t, lifecycleRequest(short, http.MethodGet, "/login", nil))
-	// Both cookies were issued by the real proxy. Wait for the short deadline,
-	// then send them explicitly so the client's cookie jar cannot hide a bug.
-	time.Sleep(time.Until(shortCookie.Expires))
+	// Send the cookies explicitly at the boundary, without a browser jar.
+	now = shortCookie.Expires
 	before := idp.calls.Load()
 	for _, tc := range []struct {
 		name   string
@@ -128,7 +134,7 @@ func TestExpiredAndRetiredCookiesAreClearedBeforeRouting(t *testing.T) {
 				res := lifecycleRequest(tc.proxy, method, "/account?view=list", tc.cookie)
 				cookies := res.Result().Cookies()
 				if len(cookies) != 1 || cookies[0].Name != tc.cookie.Name || cookies[0].Value != "" ||
-					cookies[0].MaxAge >= 0 || !cookies[0].Expires.Before(time.Now()) ||
+					cookies[0].MaxAge >= 0 || !cookies[0].Expires.Before(now) ||
 					cookies[0].Path != "/" || cookies[0].Domain != "" || !cookies[0].HttpOnly ||
 					!cookies[0].Secure || cookies[0].SameSite != http.SameSiteLaxMode ||
 					res.Header().Get("Cache-Control") != "no-store" {
@@ -150,7 +156,7 @@ func TestExpiredAndRetiredCookiesAreClearedBeforeRouting(t *testing.T) {
 }
 
 func TestCookieAndSlotLimitsKeepTheLastGoodCookie(t *testing.T) {
-	idp := startLifecycleIDP(t)
+	idp := startLifecycleIDP(t, nil)
 	proxy := idp.replica(t, time.Hour, []byte("01234567890123456789012345678901"))
 	first := issuedCookie(t, lifecycleRequest(proxy, http.MethodGet, "/login", nil))
 	res := lifecycleRequest(proxy, http.MethodGet, "/large", first)
@@ -170,7 +176,7 @@ func TestCookieAndSlotLimitsKeepTheLastGoodCookie(t *testing.T) {
 }
 
 func TestCachePolicyForSessionResponses(t *testing.T) {
-	idp := startLifecycleIDP(t)
+	idp := startLifecycleIDP(t, nil)
 	proxy := idp.replica(t, time.Hour, secureTestConfig().CookieKeys...)
 	login := lifecycleRequest(proxy, http.MethodGet, "/login?authuser=new", nil)
 	cookie := issuedCookie(t, login)
@@ -186,5 +192,40 @@ func TestCachePolicyForSessionResponses(t *testing.T) {
 	public := lifecycleRequest(proxy, http.MethodGet, "/public", nil)
 	if public.Code != http.StatusNoContent || public.Header().Get("Cache-Control") != "public, max-age=600" {
 		t.Error("anonymous responses should keep the upstream cache policy")
+	}
+}
+
+func TestRefreshAtDeadlineDoesNotOverwriteBrowserCookie(t *testing.T) {
+	var clock atomic.Int64
+	clock.Store(1800000000)
+	idp := startLifecycleIDP(t, func() { clock.Add(1) })
+	h := idp.replica(t, time.Second, secureTestConfig().CookieKeys...)
+	h.now = func() time.Time { return time.Unix(clock.Load(), 0) }
+	first := issuedCookie(t, lifecycleRequest(h, http.MethodGet, "/login", nil))
+	res := lifecycleRequest(h, http.MethodPost, "/refresh", first)
+	if res.Code != http.StatusConflict || res.Header().Get("Cache-Control") != "no-store" ||
+		res.Header().Get("Location") != "" || len(res.Header().Values("Set-Cookie")) != 0 {
+		t.Fatal("a late refresh must not replace or delete a newer browser session")
+	}
+	if idp.calls.Load() != 2 {
+		t.Fatal("expected one login and one refresh at the IdP")
+	}
+}
+
+func TestRefreshUnderShorterPolicyWritesOnlyTheRemainingLifetime(t *testing.T) {
+	idp := startLifecycleIDP(t, nil)
+	start := time.Unix(1800000000, 0)
+	writer := idp.replica(t, time.Hour, secureTestConfig().CookieKeys...)
+	writer.now = func() time.Time { return start }
+	first := issuedCookie(t, lifecycleRequest(writer, http.MethodGet, "/login", nil))
+	reader := idp.replica(t, time.Minute, secureTestConfig().CookieKeys...)
+	reader.now = func() time.Time { return start.Add(55 * time.Second) }
+	last := issuedCookie(t, lifecycleRequest(reader, http.MethodGet, "/refresh", first))
+	if !last.Expires.Equal(start.Add(time.Minute)) || last.MaxAge != 5 {
+		t.Fatal("refresh did not keep the shorter deadline and remaining cookie age")
+	}
+	writer.now = func() time.Time { return start.Add(time.Minute) }
+	if res := lifecycleRequest(writer, http.MethodGet, "/account", last); res.Code != http.StatusSeeOther {
+		t.Fatal("the sealed deadline must survive a longer local policy")
 	}
 }
