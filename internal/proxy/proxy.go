@@ -130,6 +130,10 @@ func New(upstream *url.URL, cfg Config) (*Handler, error) {
 			writeSafeError(w, http.StatusConflict, "session expired during this request")
 			return
 		}
+		if errors.Is(err, session.ErrCookieNotYetValid) {
+			writeSafeError(w, http.StatusServiceUnavailable, "session clock is not ready")
+			return
+		}
 		h.logger.Error("upstream request failed", "path", safeRequestPath(r))
 		writeSafeError(w, http.StatusBadGateway, "upstream request failed")
 	}
@@ -154,8 +158,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	state, err := h.readState(r)
 	if err != nil {
-		h.logger.Warn("invalid session cookie", "path", r.URL.Path, "error", err.Error())
-		h.invalidCookieResponse(w, r)
+		h.cookieErrorResponse(w, r, err)
 		return
 	}
 
@@ -338,8 +341,7 @@ func (h *Handler) serveSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	state, err := h.readState(r)
 	if err != nil {
-		h.logger.Warn("invalid session cookie", "path", r.URL.Path, "error", err.Error())
-		h.invalidCookieResponse(w, r)
+		h.cookieErrorResponse(w, r, err)
 		return
 	}
 	type publicEntry struct {
@@ -400,7 +402,16 @@ func (h *Handler) allowedOrigin(r *http.Request) bool {
 	return true
 }
 
-func (h *Handler) invalidCookieResponse(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) cookieErrorResponse(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, session.ErrCookieNotYetValid) {
+		h.logger.Warn("session clock is behind", "path", r.URL.Path)
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			w.Header().Set("Retry-After", "1")
+		}
+		writeSafeError(w, http.StatusServiceUnavailable, "session clock is not ready")
+		return
+	}
+	h.logger.Warn("invalid session cookie", "path", r.URL.Path, "error", err.Error())
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Add("Set-Cookie", h.expireCookie().String())
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {

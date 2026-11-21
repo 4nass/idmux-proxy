@@ -12,8 +12,11 @@ After the last slot is removed, the next new login starts a new clock.
 The proxy checks the deadline before routing a request. At or after the
 deadline it clears the cookie. A shorter configured TTL also applies to old
 cookies, measured from their issue time. A longer TTL does not extend a
-stored deadline. A replica rejects an issue time ahead of its clock. Keep
-replica clocks in sync and use the same TTL on every replica.
+stored deadline. Keep replica clocks in sync and use the same TTL on every
+replica. A cookie is never accepted before its issue time. If an otherwise
+valid cookie is up to five seconds ahead, the reader returns 503 without
+forwarding the request or deleting the cookie. GET and HEAD include
+`Retry-After: 1`. A larger difference follows normal invalid-cookie recovery.
 
 Lowering the TTL does not change copies already held by browsers. If a
 replica later raises its TTL, an unchanged copy can work again until its

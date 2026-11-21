@@ -15,6 +15,10 @@ import (
 
 const defaultCookieBytes = 3800
 
+const clockRetryWindow = 5 * time.Second
+
+var ErrCookieNotYetValid = errors.New("session cookie is not valid yet")
+
 type Sealer struct {
 	active       cipher.AEAD
 	readers      []cipher.AEAD
@@ -50,10 +54,16 @@ func NewSealer(keys ...[]byte) (*Sealer, error) {
 }
 
 func validateCookieState(state State, maxSessions int, now time.Time) error {
-	if state.IssuedAt <= 0 || state.IssuedAt > now.Unix() || state.ExpiresAt <= state.IssuedAt {
+	if state.IssuedAt <= 0 || state.IssuedAt > now.Add(clockRetryWindow).Unix() || state.ExpiresAt <= state.IssuedAt {
 		return errors.New("session cookie has an invalid lifetime")
 	}
-	return state.Validate(maxSessions, now)
+	if err := state.Validate(maxSessions, now); err != nil {
+		return err
+	}
+	if state.IssuedAt > now.Unix() {
+		return ErrCookieNotYetValid
+	}
+	return nil
 }
 
 func (s *Sealer) Seal(state State, now time.Time) (string, error) {

@@ -21,6 +21,10 @@ Use a secret manager. In the steps below, A and B are key labels, not key
 values. Each key must be 32 random bytes, stored in base64. All replicas must
 use the same session policy and have clocks that agree.
 
+Monitor clock offset before and during rollout. If a replica reports
+`session clock is behind`, check its time source and the writers' clocks.
+Restarting the proxy or changing keys does not fix clock drift.
+
 | Step | Active key (`IDMUX_ENCRYPTION_KEY`) | Read keys (`IDMUX_ENCRYPTION_KEY_PREVIOUS`) |
 | --- | --- | --- |
 | Start | A | empty |

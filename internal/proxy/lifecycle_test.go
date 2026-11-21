@@ -229,3 +229,35 @@ func TestRefreshUnderShorterPolicyWritesOnlyTheRemainingLifetime(t *testing.T) {
 		t.Fatal("the sealed deadline must survive a longer local policy")
 	}
 }
+
+func TestReplicaBehindIssuerWaitsWithoutDeletingCookie(t *testing.T) {
+	idp := startLifecycleIDP(t, nil)
+	start := time.Unix(1800000000, 0)
+	h := idp.replica(t, time.Hour, secureTestConfig().CookieKeys...)
+	now := start
+	h.now = func() time.Time { return now }
+	first := issuedCookie(t, lifecycleRequest(h, http.MethodGet, "/login", nil))
+	// Five seconds is the largest difference treated as transient.
+	for _, skew := range []time.Duration{5 * time.Second, time.Nanosecond} {
+		now = start.Add(-skew)
+		for _, path := range []string{"/account", "/sessions"} {
+			res := lifecycleRequest(h, http.MethodGet, path, first)
+			if res.Code != http.StatusServiceUnavailable || len(res.Header().Values("Set-Cookie")) != 0 ||
+				res.Header().Get("Cache-Control") != "no-store" || res.Header().Get("Retry-After") == "" {
+				t.Fatalf("clock lag on %s should preserve the cookie and ask the client to wait", path)
+			}
+		}
+	}
+	if idp.calls.Load() != 1 {
+		t.Fatal("a session was routed before its issue time")
+	}
+	now = start
+	if res := lifecycleRequest(h, http.MethodGet, "/account", first); res.Code != http.StatusNoContent {
+		t.Fatal("the same cookie should work once the replica clock catches up")
+	}
+	now = start.Add(-6 * time.Second)
+	res := lifecycleRequest(h, http.MethodGet, "/account", first)
+	if cookies := res.Result().Cookies(); res.Code != http.StatusSeeOther || len(cookies) != 1 || cookies[0].MaxAge >= 0 {
+		t.Fatal("a clock difference outside the recovery window should clear the invalid cookie")
+	}
+}
