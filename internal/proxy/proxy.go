@@ -277,6 +277,9 @@ func (h *Handler) modifyResponse(response *http.Response) error {
 	}
 
 	removeSensitiveResponseHeaders(response.Header)
+	if changed || !request.target.New {
+		response.Header.Set("Cache-Control", "no-store")
+	}
 	if containsCookiesDirective(response.Header.Values("Clear-Site-Data")) {
 		response.Header.Del("Clear-Site-Data")
 	}

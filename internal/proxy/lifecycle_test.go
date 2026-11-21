@@ -20,9 +20,12 @@ func startLifecycleIDP(t *testing.T) *lifecycleIDP {
 	idp := &lifecycleIDP{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		idp.calls.Add(1)
+		w.Header().Set("Cache-Control", "public, max-age=600")
 		switch r.URL.Path {
 		case "/login":
 			w.Header().Add("Set-Cookie", "idp=test-account; Path=/")
+		case "/public":
+			// A public resource that does not read or write a session.
 		default:
 			cookies := r.Cookies()
 			if len(cookies) != 1 || cookies[0].Name != "idp" || cookies[0].Value != "test-account" {
@@ -163,5 +166,25 @@ func TestCookieAndSlotLimitsKeepTheLastGoodCookie(t *testing.T) {
 	res = lifecycleRequest(proxy, http.MethodGet, "/login?authuser=new", full)
 	if res.Code != http.StatusBadRequest || idp.calls.Load() != before || len(res.Header().Values("Set-Cookie")) != 0 {
 		t.Fatal("a full cookie should stop a new login before it reaches the IdP")
+	}
+}
+
+func TestCachePolicyForSessionResponses(t *testing.T) {
+	idp := startLifecycleIDP(t)
+	proxy := idp.replica(t, time.Hour, secureTestConfig().CookieKeys...)
+	login := lifecycleRequest(proxy, http.MethodGet, "/login?authuser=new", nil)
+	cookie := issuedCookie(t, login)
+	account := lifecycleRequest(proxy, http.MethodGet, "/account", cookie)
+	if account.Code != http.StatusNoContent || account.Header().Get("Set-Cookie") != "" {
+		t.Fatal("expected a read-only session response")
+	}
+	for _, res := range []*httptest.ResponseRecorder{login, account} {
+		if res.Header().Get("Cache-Control") != "no-store" {
+			t.Error("session responses must not be stored")
+		}
+	}
+	public := lifecycleRequest(proxy, http.MethodGet, "/public", nil)
+	if public.Code != http.StatusNoContent || public.Header().Get("Cache-Control") != "public, max-age=600" {
+		t.Error("anonymous responses should keep the upstream cache policy")
 	}
 }

@@ -30,6 +30,10 @@ are not sent twice. Both responses clear the composite cookie and use
 login; the proxy does not force a password prompt. Health and readiness
 probes do not use cookies.
 
+The proxy sends `Cache-Control: no-store` when a response uses a selected
+session or sets or clears the composite cookie. Do not configure an edge
+cache to override this rule.
+
 ## How much fits?
 
 - `IDMUX_MAX_SESSIONS` defaults to 8 and accepts 1 to 32. Empty slots can
