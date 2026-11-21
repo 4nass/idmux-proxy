@@ -93,6 +93,7 @@ func TestStateValidateRejectsBrokenInvariants(t *testing.T) {
 func TestSealerRejectsExpiredCookie(t *testing.T) {
 	sealer := newInvariantTestSealer(t)
 	state := NewState()
+	state.IssuedAt = time.Now().Add(-time.Hour).Unix()
 	state.ExpiresAt = time.Now().Add(-time.Minute).Unix()
 	value := sealInvariantPayload(t, sealer, state)
 

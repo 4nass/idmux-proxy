@@ -1,13 +1,16 @@
 package session
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestSealerRoundTripAndTamperRejection(t *testing.T) {
 	sealer, err := NewSealer([]byte("01234567890123456789012345678901"))
 	if err != nil {
 		t.Fatalf("create sealer: %v", err)
 	}
-	state := NewState()
+	state := cookieTestState()
 	if _, err := state.Add("opaque-idp-session", 4); err != nil {
 		t.Fatalf("add state: %v", err)
 	}
@@ -39,7 +42,7 @@ func TestSealerReadsPreviousKeyDuringRotation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create old sealer: %v", err)
 	}
-	state := NewState()
+	state := cookieTestState()
 	if _, err := state.Add("old-session", 4); err != nil {
 		t.Fatalf("add state: %v", err)
 	}
@@ -78,4 +81,27 @@ func FuzzSealerOpenDoesNotPanic(f *testing.F) {
 		}()
 		_, _ = sealer.Open(value, 8)
 	})
+}
+
+func cookieTestState() State {
+	now := time.Now()
+	state := NewState()
+	state.IssuedAt = now.Unix()
+	state.ExpiresAt = now.Add(time.Hour).Unix()
+	return state
+}
+
+func TestCookieRequiresAnOrderedLifetime(t *testing.T) {
+	sealer := newInvariantTestSealer(t)
+	now := time.Now().Unix()
+	for _, times := range [][2]int64{{0, 0}, {0, now + 60}, {now, 0}, {now + 60, now + 120}, {now, now}} {
+		state := NewState()
+		state.IssuedAt, state.ExpiresAt = times[0], times[1]
+		if _, err := sealer.Seal(state); err == nil {
+			t.Error("issued a cookie without a valid lifetime")
+		}
+		if _, err := sealer.Open(sealInvariantPayload(t, sealer, state), 4); err == nil {
+			t.Error("accepted a cookie without a valid lifetime")
+		}
+	}
 }

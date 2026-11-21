@@ -49,8 +49,16 @@ func NewSealer(keys ...[]byte) (*Sealer, error) {
 	}, nil
 }
 
+func validateCookieState(state State, maxSessions int) error {
+	now := time.Now()
+	if state.IssuedAt <= 0 || state.IssuedAt > now.Unix() || state.ExpiresAt <= state.IssuedAt {
+		return errors.New("session cookie has an invalid lifetime")
+	}
+	return state.Validate(maxSessions, now)
+}
+
 func (s *Sealer) Seal(state State) (string, error) {
-	if err := state.Validate(0, time.Now()); err != nil {
+	if err := validateCookieState(state, 0); err != nil {
 		return "", fmt.Errorf("validate state before sealing: %w", err)
 	}
 	plaintext, err := json.Marshal(state)
@@ -97,7 +105,7 @@ func (s *Sealer) Open(value string, maxSessions int) (State, error) {
 		if err := decoder.Decode(&trailing); err != io.EOF {
 			return State{}, errors.New("session cookie payload has trailing data")
 		}
-		if err := state.Validate(maxSessions, time.Now()); err != nil {
+		if err := validateCookieState(state, maxSessions); err != nil {
 			return State{}, fmt.Errorf("validate session cookie: %w", err)
 		}
 		return state, nil
