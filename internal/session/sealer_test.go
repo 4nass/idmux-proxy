@@ -22,7 +22,11 @@ func TestSealerRoundTripAndTamperRejection(t *testing.T) {
 	if opened.Sessions[0].IDPSessionID != "opaque-idp-session" {
 		t.Fatalf("unexpected opened session: %+v", opened.Sessions)
 	}
-	tampered := value[:len(value)-1] + "A"
+	first := "A"
+	if value[0] == 'A' {
+		first = "B"
+	}
+	tampered := first + value[1:]
 	if _, err := sealer.Open(tampered, 4); err == nil {
 		t.Fatal("expected tampered cookie to be rejected")
 	}
