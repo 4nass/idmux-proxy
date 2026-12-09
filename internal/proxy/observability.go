@@ -7,13 +7,17 @@ import (
 	"encoding/hex"
 	"net"
 	"net/http"
-	"strings"
 )
 
-type requestIDKey struct{}
+type requestLogKey struct{}
 
-func requestIDFrom(ctx context.Context) string {
-	value, _ := ctx.Value(requestIDKey{}).(string)
+type requestLogFields struct {
+	id   string
+	path string
+}
+
+func requestLogFrom(ctx context.Context) requestLogFields {
+	value, _ := ctx.Value(requestLogKey{}).(requestLogFields)
 	return value
 }
 
@@ -39,19 +43,10 @@ func safeLogPath(r *http.Request, cfg Config) string {
 	if r == nil || r.URL == nil {
 		return "/"
 	}
-	control := strings.TrimRight(cfg.ControlPathPrefix, "/")
-	switch r.URL.Path {
-	case control + "/healthz":
-		return "/__idmux/healthz"
-	case control + "/readyz":
-		return "/__idmux/readyz"
-	case control + "/sessions":
-		return "/__idmux/sessions"
-	case control + "/metrics":
-		return "/__idmux/metrics"
+	if route := controlRoute(r.URL.Path, cfg.ControlPathPrefix); route != "" {
+		return "/__idmux" + route
 	}
-	if prefix := strings.TrimRight(cfg.LogoutPathPrefix, "/"); prefix != "" &&
-		(r.URL.Path == prefix || strings.HasPrefix(r.URL.Path, prefix+"/")) {
+	if isLogoutPath(r.URL.Path, cfg.LogoutPathPrefix) {
 		return "/logout"
 	}
 	return "/"
@@ -59,23 +54,31 @@ func safeLogPath(r *http.Request, cfg Config) string {
 
 type observedResponseWriter struct {
 	http.ResponseWriter
-	status int
-	wrote  bool
+	status           int
+	wroteFinalHeader bool
+	requestID        string
 }
 
 func (w *observedResponseWriter) WriteHeader(status int) {
+	if w.wroteFinalHeader {
+		return
+	}
+	header := w.Header()
+	header.Set("X-Request-ID", w.requestID)
 	if status >= 100 && status < 200 && status != http.StatusSwitchingProtocols {
+		// Informational responses do not go through ModifyResponse.
+		header.Del("Set-Cookie")
+		header.Del("Clear-Site-Data")
+		removeSensitiveResponseHeaders(header)
 		w.ResponseWriter.WriteHeader(status)
 		return
 	}
-	if !w.wrote {
-		w.status, w.wrote = status, true
-	}
+	w.status, w.wroteFinalHeader = status, true
 	w.ResponseWriter.WriteHeader(status)
 }
 
 func (w *observedResponseWriter) Write(data []byte) (int, error) {
-	if !w.wrote {
+	if !w.wroteFinalHeader {
 		w.WriteHeader(http.StatusOK)
 	}
 	return w.ResponseWriter.Write(data)
@@ -90,14 +93,18 @@ func (w *observedResponseWriter) Flush() {
 }
 
 func (w *observedResponseWriter) FlushError() error {
-	if !w.wrote {
+	if !w.wroteFinalHeader {
 		w.WriteHeader(http.StatusOK)
 	}
 	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 func (w *observedResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	return http.NewResponseController(w.ResponseWriter).Hijack()
+	conn, buffered, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err == nil && !w.wroteFinalHeader {
+		w.status, w.wroteFinalHeader = http.StatusSwitchingProtocols, true
+	}
+	return conn, buffered, err
 }
 
 func (w *observedResponseWriter) Push(target string, options *http.PushOptions) error {
@@ -106,4 +113,13 @@ func (w *observedResponseWriter) Push(target string, options *http.PushOptions) 
 		return http.ErrNotSupported
 	}
 	return pusher.Push(target, options)
+}
+
+func (h *Handler) logUpstreamBodyError(r *http.Request, status int) {
+	fields := requestLogFrom(r.Context())
+	h.logger.Error("upstream response body could not be read",
+		"event", "upstream_body_error",
+		"request_id", fields.id,
+		"path", fields.path,
+		"status", status)
 }

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"log/slog"
 	"net/http"
 	"net/http/httputil"
@@ -46,7 +48,6 @@ type requestState struct {
 	target        session.Target
 	logout        bool
 	changed       bool
-	requestID     string
 	upstreamError bool
 }
 
@@ -112,7 +113,9 @@ func New(upstream *url.URL, cfg Config) (*Handler, error) {
 	}
 
 	h := &Handler{cfg: cfg, sealer: sealer, logger: logger, metrics: &proxyMetrics{}}
-	reverseProxy := &httputil.ReverseProxy{}
+	// ReverseProxy may put raw transport error text in its own logs. Only
+	// emit the safe, request-scoped events below and in the measured transport.
+	reverseProxy := &httputil.ReverseProxy{ErrorLog: log.New(io.Discard, "", 0)}
 	reverseProxy.Rewrite = func(proxyRequest *httputil.ProxyRequest) {
 		proxyRequest.SetURL(upstream)
 		req := proxyRequest.Out
@@ -138,11 +141,13 @@ func New(upstream *url.URL, cfg Config) (*Handler, error) {
 		} else {
 			req.Header.Set("Cookie", strings.Join(forwardCookies, "; "))
 		}
-		req.Header.Set("X-Request-ID", value.requestID)
+		req.Header.Set("X-Request-ID", requestLogFrom(req.Context()).id)
 		canonicalizeRoutingQuery(req.URL, value.target)
 		removeSensitiveBoundaryHeaders(req.Header)
 	}
-	reverseProxy.Transport = measuredTransport{next: http.DefaultTransport, metrics: h.metrics}
+	reverseProxy.Transport = measuredTransport{
+		next: http.DefaultTransport, metrics: h.metrics, onBodyReadError: h.logUpstreamBodyError,
+	}
 	reverseProxy.ModifyResponse = h.modifyResponse
 	reverseProxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 		var maxBytesError *http.MaxBytesError
@@ -151,10 +156,11 @@ func New(upstream *url.URL, cfg Config) (*Handler, error) {
 			return
 		}
 		recordUpstreamError(r, h.metrics)
+		fields := requestLogFrom(r.Context())
 		h.logger.Error("upstream request failed",
 			"event", "upstream_error",
-			"request_id", requestIDFrom(r.Context()),
-			"path", safeLogPath(r, h.cfg),
+			"request_id", fields.id,
+			"path", fields.path,
 			"status", http.StatusBadGateway)
 		writeSafeError(w, http.StatusBadGateway, "upstream request failed")
 	}
@@ -179,14 +185,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	started := time.Now()
-	observed := &observedResponseWriter{ResponseWriter: w, status: http.StatusOK}
-	observed.Header().Set("X-Request-ID", requestID)
-	r = r.Clone(context.WithValue(r.Context(), requestIDKey{}, requestID))
-	logoutRequest := h.isLogoutPath(r.URL.Path)
+	observed := &observedResponseWriter{ResponseWriter: w, status: http.StatusOK, requestID: requestID}
+	fields := requestLogFields{id: requestID, path: safeLogPath(r, h.cfg)}
+	r = r.WithContext(context.WithValue(r.Context(), requestLogKey{}, fields))
+	logoutRequest := isLogoutPath(r.URL.Path, h.cfg.LogoutPathPrefix)
 	if logoutRequest {
 		h.metrics.logouts.Add(1)
 	}
 	var targetIndex *int
+	var routingOutcome string
 	defer func() {
 		duration := time.Since(started)
 		h.metrics.requests.Add(1)
@@ -195,12 +202,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"event", "request_completed",
 			"request_id", requestID,
 			"method", safeMethod(r.Method),
-			"path", safeLogPath(r, h.cfg),
+			"path", fields.path,
 			"status", observed.status,
 			"duration_ms", duration.Milliseconds(),
 		}
 		if targetIndex != nil {
 			attributes = append(attributes, "session_index", *targetIndex)
+		}
+		if routingOutcome != "" {
+			attributes = append(attributes, "routing_outcome", routingOutcome)
 		}
 		h.logger.Info("request completed", attributes...)
 	}()
@@ -215,30 +225,30 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	state, err := h.readState(r)
 	if err != nil {
-		h.logger.Warn("invalid session cookie", "event", "invalid_cookie", "request_id", requestID, "path", safeLogPath(r, h.cfg))
 		h.invalidCookieResponse(observed, r)
 		return
 	}
 
-	requestedTarget, err := session.ResolveTarget(r)
-	if err != nil {
-		h.logger.Warn("invalid session routing input", "event", "invalid_routing_input", "request_id", requestID, "path", safeLogPath(r, h.cfg))
+	requestedTarget, routingErr := session.ResolveTarget(r)
+	if routingErr != nil {
+		h.logger.Warn("invalid session routing input", "event", "invalid_routing_input", "request_id", requestID, "path", fields.path)
 		requestedTarget = session.Target{Index: 0}
 	}
 	target, fallback := fallbackTarget(requestedTarget, state)
-	if fallback {
+	if fallback || routingErr != nil {
 		h.metrics.fallbacks.Add(1)
+		routingOutcome = "fallback"
 	}
 	if err := validateTarget(target, state, h.cfg.MaxSessions); err != nil {
+		routingOutcome = "rejected"
 		writeSafeError(observed, http.StatusBadRequest, "invalid session target")
 		return
 	}
 
 	request := &requestState{
-		state:     state,
-		target:    target,
-		logout:    h.isLogoutPath(r.URL.Path),
-		requestID: requestID,
+		state:  state,
+		target: target,
+		logout: logoutRequest,
 	}
 	if !target.New && target.Index >= 0 {
 		index := target.Index
@@ -301,7 +311,10 @@ func (h *Handler) modifyResponse(response *http.Response) error {
 	if response.Request == nil {
 		return errors.New("upstream response has no request")
 	}
-	response.Header.Set("X-Request-ID", requestIDFrom(response.Request.Context()))
+	if response.StatusCode == http.StatusSwitchingProtocols {
+		// ReverseProxy writes upgrades directly to the hijacked connection.
+		response.Header.Set("X-Request-ID", requestLogFrom(response.Request.Context()).id)
+	}
 	request, _ := response.Request.Context().Value(requestStateKey{}).(*requestState)
 	if request == nil {
 		return nil
@@ -372,10 +385,27 @@ func (h *Handler) modifyResponse(response *http.Response) error {
 	return nil
 }
 
+func controlRoute(path, prefix string) string {
+	if route, ok := strings.CutPrefix(path, strings.TrimRight(prefix, "/")); ok {
+		switch route {
+		case "/healthz", "/readyz", "/sessions", "/metrics":
+			return route
+		}
+	}
+	return ""
+}
+
 func (h *Handler) serveControl(w http.ResponseWriter, r *http.Request) bool {
-	prefix := strings.TrimRight(h.cfg.ControlPathPrefix, "/")
-	switch r.URL.Path {
-	case prefix + "/healthz", prefix + "/readyz":
+	route := controlRoute(r.URL.Path, h.cfg.ControlPathPrefix)
+	if route == "" {
+		return false
+	}
+	if len(r.Header.Values("Origin")) > 1 || len(r.Header.Values("Referer")) > 1 {
+		writeSafeError(w, http.StatusForbidden, "origin is not trusted")
+		return true
+	}
+	switch route {
+	case "/healthz", "/readyz":
 		if r.Method != http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return true
@@ -383,16 +413,12 @@ func (h *Handler) serveControl(w http.ResponseWriter, r *http.Request) bool {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
-		return true
-	case prefix + "/sessions":
+	case "/sessions":
 		h.serveSessions(w, r)
-		return true
-	case prefix + "/metrics":
+	case "/metrics":
 		h.serveMetrics(w, r)
-		return true
-	default:
-		return false
 	}
+	return true
 }
 
 func (h *Handler) serveMetrics(w http.ResponseWriter, r *http.Request) {
@@ -415,10 +441,6 @@ func (h *Handler) serveSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	state, err := h.readState(r)
 	if err != nil {
-		h.logger.Warn("invalid session cookie",
-			"event", "invalid_cookie",
-			"request_id", requestIDFrom(r.Context()),
-			"path", safeLogPath(r, h.cfg))
 		h.invalidCookieResponse(w, r)
 		return
 	}
@@ -450,14 +472,7 @@ func (h *Handler) serveSessions(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) allowedOrigin(r *http.Request) bool {
 	for _, header := range []string{"Origin", "Referer"} {
-		values := r.Header.Values(header)
-		if len(values) > 1 {
-			return false
-		}
-		if len(values) == 0 {
-			continue
-		}
-		value := strings.TrimSpace(values[0])
+		value := strings.TrimSpace(r.Header.Get(header))
 		if value == "" {
 			continue
 		}
@@ -481,6 +496,11 @@ func (h *Handler) allowedOrigin(r *http.Request) bool {
 }
 
 func (h *Handler) invalidCookieResponse(w http.ResponseWriter, r *http.Request) {
+	fields := requestLogFrom(r.Context())
+	h.logger.Warn("invalid session cookie",
+		"event", "invalid_cookie",
+		"request_id", fields.id,
+		"path", fields.path)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Add("Set-Cookie", h.expireCookie().String())
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
@@ -544,8 +564,8 @@ func sameSite(value string) http.SameSite {
 	}
 }
 
-func (h *Handler) isLogoutPath(path string) bool {
-	prefix := strings.TrimRight(h.cfg.LogoutPathPrefix, "/")
+func isLogoutPath(path, prefix string) bool {
+	prefix = strings.TrimRight(prefix, "/")
 	return prefix != "" && (path == prefix || strings.HasPrefix(path, prefix+"/"))
 }
 

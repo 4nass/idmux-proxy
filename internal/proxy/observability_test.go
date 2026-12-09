@@ -2,10 +2,15 @@ package proxy
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
+	"log"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/textproto"
 	"net/url"
 	"strings"
 	"testing"
@@ -18,10 +23,11 @@ func TestObservabilityRedactsSecretsAndTracksProxyBehavior(t *testing.T) {
 		idpSecret   = "private-idp-session" // #nosec G101 -- Synthetic marker for the redaction test.
 		cookieKey   = "01234567890123456789012345678901"
 	)
-	var upstreamRequestIDs []string
+	upstreamRequestIDs := make(chan string, 6)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestID := r.Header.Get("X-Request-ID")
-		upstreamRequestIDs = append(upstreamRequestIDs, requestID)
+		upstreamRequestIDs <- requestID
+		w.Header().Set("X-Request-ID", "upstream-id")
 		if requestID == "" || requestID == "attacker-id" {
 			t.Error("upstream did not receive a generated request ID")
 		}
@@ -46,6 +52,7 @@ func TestObservabilityRedactsSecretsAndTracksProxyBehavior(t *testing.T) {
 	var logs bytes.Buffer
 	cfg := secureTestConfig()
 	cfg.CookieKeys = [][]byte{[]byte(cookieKey)}
+	cfg.MaxSessions = 1
 	cfg.LogoutPathPrefix = "/logout"
 	cfg.ControlPathPrefix = "/__idmux"
 	cfg.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
@@ -53,11 +60,29 @@ func TestObservabilityRedactsSecretsAndTracksProxyBehavior(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(handler)
+	completed := make(chan struct{}, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler.ServeHTTP(w, r)
+		completed <- struct{}{}
+	}))
 	defer server.Close()
-	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{
+		Timeout:       5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	nextUpstreamID := func() string {
+		t.Helper()
+		select {
+		case id := <-upstreamRequestIDs:
+			return id
+		default:
+			t.Fatal("proxy did not contact the upstream")
+			return ""
+		}
+	}
 
 	login := observeRequest(t, client, server.URL+"/login?code="+querySecret, nil, "attacker-id")
+	<-completed
 	if login.StatusCode != http.StatusOK {
 		t.Fatalf("login status %d", login.StatusCode)
 	}
@@ -73,7 +98,7 @@ func TestObservabilityRedactsSecretsAndTracksProxyBehavior(t *testing.T) {
 	if composite == nil || login.Header.Get("X-Request-ID") == "attacker-id" {
 		t.Fatal("proxy did not issue a composite cookie and a new request ID")
 	}
-	if upstreamRequestIDs[0] != login.Header.Get("X-Request-ID") {
+	if nextUpstreamID() != login.Header.Get("X-Request-ID") {
 		t.Fatal("the browser response and upstream log cannot be correlated")
 	}
 
@@ -82,6 +107,7 @@ func TestObservabilityRedactsSecretsAndTracksProxyBehavior(t *testing.T) {
 		status int
 	}{
 		{server.URL + "/account?token=" + querySecret, http.StatusOK},
+		{server.URL + "/account?authuser=invalid", http.StatusOK},
 		{server.URL + "/error?access_token=" + querySecret, http.StatusServiceUnavailable},
 		{server.URL + "/malformed-error?access_token=" + querySecret, http.StatusBadGateway},
 		{server.URL + "/fallback?authuser=7", http.StatusOK},
@@ -92,13 +118,19 @@ func TestObservabilityRedactsSecretsAndTracksProxyBehavior(t *testing.T) {
 			cookie = composite
 		}
 		response := observeRequest(t, client, test.target, cookie, "attacker-id")
+		<-completed
 		if response.StatusCode != test.status {
 			t.Errorf("%s status = %d, want %d", test.target, response.StatusCode, test.status)
 		}
-		lastID := upstreamRequestIDs[len(upstreamRequestIDs)-1]
+		lastID := nextUpstreamID()
 		if response.Header.Get("X-Request-ID") != lastID {
 			t.Fatal("the browser response and upstream log cannot be correlated")
 		}
+	}
+	rejected := observeRequest(t, client, server.URL+"/login?authuser=new", composite, "attacker-id")
+	<-completed
+	if rejected.StatusCode != http.StatusBadRequest {
+		t.Errorf("session limit response status = %d, want 400", rejected.StatusCode)
 	}
 
 	invalid := &http.Cookie{
@@ -106,6 +138,7 @@ func TestObservabilityRedactsSecretsAndTracksProxyBehavior(t *testing.T) {
 		Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode,
 	}
 	invalidResponse := observeRequest(t, client, server.URL+"/invalid?code="+querySecret, invalid, "attacker-id")
+	<-completed
 	if invalidResponse.StatusCode != http.StatusSeeOther {
 		t.Errorf("invalid cookie recovery status = %d", invalidResponse.StatusCode)
 	}
@@ -119,18 +152,13 @@ func TestObservabilityRedactsSecretsAndTracksProxyBehavior(t *testing.T) {
 	if _, err := metrics.ReadFrom(metricsResponse.Body); err != nil {
 		t.Fatal(err)
 	}
+	<-completed
 	if metricsResponse.StatusCode != http.StatusOK {
 		t.Fatalf("metrics status %d", metricsResponse.StatusCode)
 	}
 	for _, name := range []string{
-		"idmux_requests_total ",
-		"idmux_request_duration_seconds_count ",
-		"idmux_upstream_requests_total ",
-		"idmux_upstream_errors_total ",
-		"idmux_upstream_duration_seconds_count ",
-		"idmux_fallback_total ",
-		"idmux_invalid_cookies_total ",
-		"idmux_logout_total ",
+		"idmux_request_duration_seconds_sum ",
+		"idmux_upstream_duration_seconds_sum ",
 	} {
 		if !strings.Contains(metrics.String(), name) {
 			t.Errorf("metrics are missing %q", name)
@@ -142,12 +170,12 @@ func TestObservabilityRedactsSecretsAndTracksProxyBehavior(t *testing.T) {
 		}
 	}
 	for name, want := range map[string]uint64{
-		"idmux_requests_total":                  7,
-		"idmux_request_duration_seconds_count":  7,
-		"idmux_upstream_requests_total":         6,
+		"idmux_requests_total":                  9,
+		"idmux_request_duration_seconds_count":  9,
+		"idmux_upstream_requests_total":         7,
 		"idmux_upstream_errors_total":           2,
-		"idmux_upstream_duration_seconds_count": 6,
-		"idmux_fallback_total":                  4,
+		"idmux_upstream_duration_seconds_count": 7,
+		"idmux_fallback_total":                  5,
 		"idmux_invalid_cookies_total":           1,
 		"idmux_logout_total":                    1,
 	} {
@@ -158,6 +186,11 @@ func TestObservabilityRedactsSecretsAndTracksProxyBehavior(t *testing.T) {
 	for _, secret := range []string{querySecret, idpSecret, cookieKey, "private-cookie-secret", "attacker-id"} {
 		if strings.Contains(logs.String(), secret) || strings.Contains(metrics.String(), secret) {
 			t.Errorf("sensitive value leaked to logs or metrics: %q", secret)
+		}
+	}
+	for _, outcome := range []string{"fallback", "rejected"} {
+		if !strings.Contains(logs.String(), `"routing_outcome":"`+outcome+`"`) {
+			t.Errorf("missing routing outcome %q", outcome)
 		}
 	}
 }
@@ -172,6 +205,20 @@ func TestMetricsEndpointAllowsOnlyGet(t *testing.T) {
 	}
 	if len(response.Header().Get("X-Request-ID")) != 32 {
 		t.Fatal("request ID missing")
+	}
+}
+
+func TestMetricsEndpointRejectsRepeatedOriginHeaders(t *testing.T) {
+	handler := newBoundaryTestHandler(t, mustObservabilityUpstream(t))
+	for _, header := range []string{"Origin", "Referer"} {
+		request := httptest.NewRequest(http.MethodGet, "http://proxy.test/control/metrics", nil)
+		request.Header.Add(header, "https://app.example.test")
+		request.Header.Add(header, "https://app.example.test")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusForbidden || response.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("repeated %s: want 403 with no-store, got %d with %q", header, response.Code, response.Header().Get("Cache-Control"))
+		}
 	}
 }
 
@@ -260,10 +307,156 @@ func observeRequest(t *testing.T, client *http.Client, target string, cookie *ht
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = response.Body.Close() })
-	if len(response.Header.Get("X-Request-ID")) != 32 {
-		t.Errorf("missing safe correlation ID: %q", response.Header.Get("X-Request-ID"))
+	ids := response.Header.Values("X-Request-ID")
+	if len(ids) != 1 || len(ids[0]) != 32 {
+		t.Errorf("expected one safe correlation ID, got %q", ids)
 	}
 	return response
+}
+
+func TestUpstreamBodyReadFailureIsCounted(t *testing.T) {
+	var standardLogs bytes.Buffer
+	previousOutput := log.Writer()
+	log.SetOutput(&standardLogs)
+	t.Cleanup(func() { log.SetOutput(previousOutput) })
+	for _, status := range []int{http.StatusOK, http.StatusServiceUnavailable} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Length", "20")
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, "short body")
+			}))
+			defer upstream.Close()
+			upstreamURL, err := url.Parse(upstream.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			upstreamURL.Path = "/tenant"
+			handler := newBoundaryTestHandler(t, upstreamURL)
+			var logs bytes.Buffer
+			handler.logger = slog.New(slog.NewJSONHandler(&logs, nil))
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "http://proxy.test/logout", nil))
+			if response.Code != status {
+				t.Errorf("response status = %d, want %d", response.Code, status)
+			}
+			if got := handler.metrics.upstreamErrors.Load(); got != 1 {
+				t.Errorf("upstream errors = %d, want 1", got)
+			}
+			id := response.Header().Get("X-Request-ID")
+			if !strings.Contains(logs.String(), `"event":"upstream_body_error","request_id":"`+id+`","path":"/logout"`) {
+				t.Error("body error log is missing its event, request ID, or original route category")
+			}
+			if strings.Contains(logs.String(), "unexpected EOF") {
+				t.Error("raw transport error appeared in logs")
+			}
+		})
+	}
+	if strings.Contains(standardLogs.String(), "unexpected EOF") {
+		t.Error("raw transport error appeared in standard logs")
+	}
+}
+
+func TestRequestIDAfterEarlyHintsAndUpstreamFailure(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Request-ID", "upstream-id")
+		w.Header().Set("Link", "</style.css>; rel=preload; as=style")
+		w.WriteHeader(http.StatusEarlyHints)
+		w.Header().Del("Link")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+	upstreamURL, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := newBoundaryTestHandler(t, upstreamURL)
+	handler.proxy.ModifyResponse = func(*http.Response) error { return errors.New("synthetic response processing error") }
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	var hints http.Header
+	trace := &httptrace.ClientTrace{Got1xxResponse: func(status int, header textproto.MIMEHeader) error {
+		if status == http.StatusEarlyHints {
+			hints = http.Header(header).Clone()
+		}
+		return nil
+	}}
+	request, err := http.NewRequestWithContext(httptrace.WithClientTrace(t.Context(), trace), http.MethodGet, server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := server.Client().Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusBadGateway {
+		t.Errorf("status = %d, want 502", response.StatusCode)
+	}
+	ids := response.Header.Values("X-Request-ID")
+	if len(ids) != 1 || len(ids[0]) != 32 {
+		t.Fatalf("expected one generated request ID on the final response, got %q", ids)
+	}
+	if got := hints.Values("X-Request-ID"); len(got) != 1 || got[0] != ids[0] {
+		t.Errorf("early hints request ID = %q, want the final response ID", got)
+	}
+	if hints.Get("Link") == "" {
+		t.Error("early hints did not preserve the Link header")
+	}
+}
+
+func TestUpgradeLogsSwitchingProtocols(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, buffered, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		if _, err := buffered.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: example\r\n\r\n"); err != nil {
+			t.Error(err)
+		}
+		if err := buffered.Flush(); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer upstream.Close()
+	upstreamURL, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	handler := newBoundaryTestHandler(t, upstreamURL)
+	handler.logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	completed := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(completed)
+		handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Connection", "Upgrade")
+	request.Header.Set("Upgrade", "example")
+	response, err := server.Client().Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	select {
+	case <-completed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("proxy did not finish the upgraded request")
+	}
+	if response.StatusCode != http.StatusSwitchingProtocols || !strings.Contains(logs.String(), `"status":101`) {
+		t.Errorf("want a 101 response and completion log; response = %d, logs = %s", response.StatusCode, logs.String())
+	}
+	ids := response.Header.Values("X-Request-ID")
+	if len(ids) != 1 || len(ids[0]) != 32 || !strings.Contains(logs.String(), ids[0]) {
+		t.Errorf("expected one generated request ID matching the log, got %q", ids)
+	}
 }
 
 func TestObservabilityLogsUseSafeRouteAndRequestMetadata(t *testing.T) {

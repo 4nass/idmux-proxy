@@ -1,7 +1,10 @@
 package proxy
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"sync"
@@ -17,10 +20,14 @@ var latencyBounds = [...]time.Duration{
 }
 
 type latencyHistogram struct {
-	mu      sync.Mutex
-	buckets [len(latencyBounds)]uint64
-	count   uint64
-	sumNS   uint64
+	mu     sync.Mutex
+	values latencySnapshot
+}
+
+type latencySnapshot struct {
+	buckets    [len(latencyBounds)]uint64
+	count      uint64
+	sumSeconds float64
 }
 
 func (h *latencyHistogram) observe(duration time.Duration) {
@@ -29,19 +36,19 @@ func (h *latencyHistogram) observe(duration time.Duration) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.count++
-	h.sumNS += uint64(duration)
+	h.values.count++
+	h.values.sumSeconds += duration.Seconds()
 	for index, bound := range latencyBounds {
 		if duration <= bound {
-			h.buckets[index]++
+			h.values.buckets[index]++
 		}
 	}
 }
 
-func (h *latencyHistogram) snapshot() ([len(latencyBounds)]uint64, uint64, uint64) {
+func (h *latencyHistogram) snapshot() latencySnapshot {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.buckets, h.count, h.sumNS
+	return h.values
 }
 
 type proxyMetrics struct {
@@ -65,12 +72,12 @@ func (m *proxyMetrics) writePrometheus(w http.ResponseWriter) {
 	}
 	writeHistogram := func(name string, histogram *latencyHistogram) {
 		_, _ = fmt.Fprintf(w, "# TYPE %s histogram\n", name)
-		buckets, count, sumNS := histogram.snapshot()
+		snapshot := histogram.snapshot()
 		for index, bound := range latencyBounds {
-			_, _ = fmt.Fprintf(w, "%s_bucket{le=%q} %d\n", name, strconv.FormatFloat(bound.Seconds(), 'f', -1, 64), buckets[index])
+			_, _ = fmt.Fprintf(w, "%s_bucket{le=%q} %d\n", name, strconv.FormatFloat(bound.Seconds(), 'f', -1, 64), snapshot.buckets[index])
 		}
-		_, _ = fmt.Fprintf(w, "%s_bucket{le=\"+Inf\"} %d\n", name, count)
-		_, _ = fmt.Fprintf(w, "%s_sum %g\n%s_count %d\n", name, float64(sumNS)/float64(time.Second), name, count)
+		_, _ = fmt.Fprintf(w, "%s_bucket{le=\"+Inf\"} %d\n", name, snapshot.count)
+		_, _ = fmt.Fprintf(w, "%s_sum %g\n%s_count %d\n", name, snapshot.sumSeconds, name, snapshot.count)
 	}
 
 	writeCounter("idmux_requests_total", m.requests.Load())
@@ -84,8 +91,9 @@ func (m *proxyMetrics) writePrometheus(w http.ResponseWriter) {
 }
 
 type measuredTransport struct {
-	next    http.RoundTripper
-	metrics *proxyMetrics
+	next            http.RoundTripper
+	metrics         *proxyMetrics
+	onBodyReadError func(*http.Request, int)
 }
 
 func (t measuredTransport) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -93,10 +101,33 @@ func (t measuredTransport) RoundTrip(request *http.Request) (*http.Response, err
 	t.metrics.upstreamRequests.Add(1)
 	response, err := t.next.RoundTrip(request)
 	t.metrics.upstreamDuration.observe(time.Since(started))
-	if response != nil && response.StatusCode >= http.StatusInternalServerError {
+	if err != nil || response == nil {
+		return response, err
+	}
+	status := response.StatusCode
+	if status >= http.StatusInternalServerError {
 		recordUpstreamError(request, t.metrics)
 	}
+	if status != http.StatusSwitchingProtocols && response.Body != nil {
+		response.Body = &measuredResponseBody{ReadCloser: response.Body, onError: func() {
+			recordUpstreamError(request, t.metrics)
+			t.onBodyReadError(request, status)
+		}}
+	}
 	return response, err
+}
+
+type measuredResponseBody struct {
+	io.ReadCloser
+	onError func()
+}
+
+func (body *measuredResponseBody) Read(data []byte) (int, error) {
+	n, err := body.ReadCloser.Read(data)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
+		body.onError()
+	}
+	return n, err
 }
 
 func recordUpstreamError(request *http.Request, metrics *proxyMetrics) {
