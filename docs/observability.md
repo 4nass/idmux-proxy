@@ -22,6 +22,9 @@ Completed requests contain a safe path category, method, status, duration in
 milliseconds, and request ID. A numeric session index is included only after
 the proxy has selected it. Unknown methods are written as `OTHER`. Arbitrary
 request paths are written as `/`; the query string is never logged.
+The `routing_outcome` field is `fallback` if the proxy uses its default routing
+rule, or `rejected` if the proxy cannot use the selected target. The field is
+omitted for normal routing and control requests.
 
 Example with synthetic values:
 
@@ -31,7 +34,9 @@ Example with synthetic values:
 
 Never log cookie values, tokens, keys, user IDs, raw URLs, query strings,
 request or response bodies, or upstream error text. Upstream failure logs
-contain the request ID and safe path category only.
+contain a fixed event name, the request ID, a safe path category, and a status.
+`upstream_body_error` means the IdP response stopped while IdMux was reading
+its body. The logged status is the one already sent to the client.
 
 ## Metrics
 
@@ -46,9 +51,13 @@ The endpoint exposes these counters:
 
 It also exposes `idmux_request_duration_seconds` and
 `idmux_upstream_duration_seconds` histograms. An upstream error is a network
-or response-processing failure, or an upstream HTTP status of 500 or higher.
+or response-processing failure, a failed body read, or an upstream HTTP status
+of 500 or higher. One request can add at most one upstream error.
 Upstream duration measures time until the IdP response headers arrive.
 Request duration includes proxying the response to the browser.
+Fallback counts requests with invalid routing input or a missing target slot
+that use the default routing rule. Explicit requests for a new session do not
+count as fallbacks.
 Logout counts requests to the configured logout path. Counters have no labels,
 so user data cannot become a metric label.
 
@@ -74,7 +83,9 @@ idmux_request_duration_seconds_sum 0.014
 idmux_request_duration_seconds_count 2
 ```
 
-Restrict access to the metrics endpoint with network policy or the deployment
-gateway if metrics should be private. Metrics contain aggregate service health,
-not session state. Do not add user IDs, cookie values, tokens, arbitrary paths,
-or request IDs as metric labels.
+The metrics endpoint does not check credentials. Block its path at the public
+gateway and let a trusted collector scrape it over the private network. A
+network policy can limit access to the proxy itself, but cannot filter HTTP
+paths on the same port. Metrics contain aggregate service health, not session
+state. Do not add user IDs, cookie values, tokens, arbitrary paths, or request
+IDs as metric labels.
