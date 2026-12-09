@@ -39,7 +39,7 @@ func TestLoginAndLogoutRouting(t *testing.T) {
 		for _, value := range test.headers {
 			req.Header.Add("X-Auth-User-Index", value)
 		}
-		target, err := h.resolveTarget(req, state, h.isLogoutPath(req.URL.Path))
+		target, _, err := h.resolveTarget(req, state, isLogoutPath(req.URL.Path, h.cfg.LogoutPathPrefix))
 		if err == nil {
 			err = validateTarget(target, state, 3)
 		}
