@@ -7,7 +7,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
 
 const edge = 'http://127.0.0.1:19000';
-const upstream = 'http://127.0.0.1:19080';
+const keycloakPort = 19080;
+const observerPort = 19004;
+const upstream = 'http://127.0.0.1:' + keycloakPort;
 const client = 'http://localhost:19003';
 const realm = '/realms/idmux-test';
 const oidc = realm + '/protocol/openid-connect';
@@ -34,7 +36,7 @@ function startProxy(binary, port, key) {
     env: {
       IDMUX_ENV: 'development',
       IDMUX_LISTEN_PORT: '127.0.0.1:' + port,
-      IDMUX_UPSTREAM_URL: upstream,
+      IDMUX_UPSTREAM_URL: 'http://127.0.0.1:' + observerPort,
       IDMUX_COOKIE_NAME: 'KEYCLOAK_IDENTITY',
       IDMUX_ENCRYPTION_KEY: key,
       IDMUX_COOKIE_SECURE: 'false',
@@ -72,13 +74,11 @@ async function startServer(port, handler) {
   return server;
 }
 
-function forward(req, res, port, cookieNames) {
+function forward(req, res, port, observe) {
   const outbound = request({
     host: '127.0.0.1', port, path: req.url, method: req.method, headers: req.headers,
   }, incoming => {
-    if (cookieNames) {
-      for (const cookie of incoming.headers['set-cookie'] ?? []) cookieNames.add(cookie.split('=', 1)[0]);
-    }
+    observe(req, incoming);
     res.writeHead(incoming.statusCode, incoming.headers);
     incoming.pipe(res);
   });
@@ -88,6 +88,67 @@ function forward(req, res, port, cookieNames) {
   });
   res.on('close', () => outbound.destroy());
   req.pipe(outbound);
+}
+
+function cookieTrace() {
+  const flows = new Map();
+  const observe = (req, response) => {
+    const url = new URL(req.url, edge);
+    let flow = 'other';
+    switch (url.pathname) {
+      case oidc + '/auth':
+        if (url.searchParams.get('prompt') === 'none') flow = 'silent';
+        else flow = url.searchParams.get('authuser') === 'new' ? 'authorize' : 'reauth';
+        break;
+      case realm + '/login-actions/authenticate':
+        flow = url.searchParams.get('authuser') === 'new' ? 'form' : 'reauth-form';
+        break;
+      case oidc + '/token': flow = 'token'; break;
+      case oidc + '/userinfo': flow = 'userinfo'; break;
+      case oidc + '/logout': flow = 'logout'; break;
+    }
+    const entry = flows.get(flow) ?? { sent: new Set(), set: new Set(), cleared: new Set() };
+    for (const cookie of (req.headers.cookie ?? '').split(';')) {
+      const name = cookie.trim().match(/^([^=;]+)=/)?.[1];
+      if (name) entry.sent.add(name);
+    }
+    for (const cookie of response.headers['set-cookie'] ?? []) {
+      const name = cookie.match(/^([^=;]+)=/)?.[1];
+      if (!name) continue;
+      entry.set.add(name);
+      if (cookie.startsWith(name + '=;') || /;\s*Max-Age=0(?:;|$)/i.test(cookie)) entry.cleared.add(name);
+    }
+    flows.set(flow, entry);
+  };
+  return { flows, observe };
+}
+
+function assertCookieFlows(browser, keycloak) {
+  for (const cookies of browser.flows.values()) {
+    assert.ok(!cookies.set.has('KEYCLOAK_IDENTITY'), 'the browser received the native identity cookie');
+    assert.ok(!cookies.sent.has('KEYCLOAK_IDENTITY'), 'the browser sent the native identity cookie');
+  }
+  assert.ok(browser.flows.get('form')?.set.has('IDMUX_SESSION'), 'the browser did not receive a composite cookie');
+  for (const cookies of keycloak.flows.values()) {
+    assert.ok(!cookies.sent.has('IDMUX_SESSION'), 'the composite cookie reached Keycloak');
+  }
+  for (const name of ['AUTH_SESSION_ID', 'KC_AUTH_SESSION_HASH', 'KC_RESTART']) {
+    assert.ok(keycloak.flows.get('authorize')?.set.has(name), 'authorization did not set ' + name);
+  }
+  assert.equal(keycloak.flows.get('authorize')?.sent.size, 0, 'a new login sent old cookies');
+  assert.ok(keycloak.flows.get('form')?.sent.has('AUTH_SESSION_ID'), 'the form lost the login transaction cookie');
+  assert.ok(keycloak.flows.get('form')?.set.has('KEYCLOAK_IDENTITY'), 'login did not set the upstream identity cookie');
+  assert.ok(keycloak.flows.get('reauth-form')?.sent.has('KEYCLOAK_IDENTITY'), 'reauthentication lost the selected identity cookie');
+  assert.ok(keycloak.flows.get('silent')?.sent.has('KEYCLOAK_IDENTITY'), 'silent sign-in did not use the selected identity cookie');
+  assert.ok(keycloak.flows.get('logout')?.cleared.has('KEYCLOAK_IDENTITY'), 'logout did not clear the upstream identity cookie');
+  for (const flow of ['token', 'userinfo']) {
+    assert.equal(keycloak.flows.get(flow)?.sent.size, 0, flow + ' must not need browser cookies');
+  }
+  for (const flow of ['authorize', 'form', 'reauth', 'reauth-form', 'silent', 'token', 'userinfo', 'logout']) {
+    const cookies = keycloak.flows.get(flow);
+    const names = direction => [...cookies[direction]].sort().join(', ') || '-';
+    console.log(`Keycloak ${flow} cookies: sent [${names('sent')}], set [${names('set')}], cleared [${names('cleared')}]`);
+  }
 }
 
 async function getJSON(response, name) {
@@ -196,10 +257,13 @@ function createClient() {
 }
 
 async function submitLogin(tab, user) {
-  const page = tab.frameLocator('iframe');
-  await page.locator('#username').fill(user);
+  const page = await tab.locator('#kc-login').count() ? tab : tab.frameLocator('iframe');
+  const submit = page.locator('#kc-login');
+  await submit.waitFor();
+  const username = page.locator('#username');
+  if (await username.isVisible()) await username.fill(user);
   await page.locator('#password').fill('idmux-dev-only');
-  await page.locator('#kc-login').click();
+  await submit.click();
 }
 
 async function slots(context) {
@@ -244,15 +308,22 @@ async function run(binary) {
   try {
     const key = randomBytes(32).toString('base64');
     for (const port of replicaPorts) proxies.push(startProxy(binary, port, key));
-    const cookieNames = new Set();
+    const browserCookies = cookieTrace();
+    const keycloakCookies = cookieTrace();
+    servers.push(await startServer(observerPort, (req, res) => forward(req, res, keycloakPort, keycloakCookies.observe)));
     let requests = 0;
     const usedReplicas = new Set();
+    const loginReplicas = new Map();
     servers.push(await startServer(19000, (req, res) => {
       const live = proxies.filter(proxy => proxy.isRunning());
       if (!live.length) return res.writeHead(502).end();
       const replica = live[requests++ % live.length];
       usedReplicas.add(replica.port);
-      forward(req, res, replica.port, cookieNames);
+      const url = new URL(req.url, edge);
+      if (url.pathname === oidc + '/auth' && url.searchParams.get('__idmux_login_frame') === '1') {
+        loginReplicas.set(url.searchParams.get('state'), replica.port);
+      }
+      forward(req, res, replica.port, browserCookies.observe);
     }));
     const rp = createClient();
     servers.push(await startServer(19003, rp.handle));
@@ -268,9 +339,16 @@ async function run(binary) {
     const bobPage = await context.newPage();
     const alice = rp.begin('new');
     const bob = rp.begin('new');
+    const failedPage = await context.newPage();
+    const badLogin = new URL(rp.begin('new').address);
+    badLogin.searchParams.set('client_id', 'unknown-test-client');
+    await failedPage.goto(badLogin.href);
+    await failedPage.getByRole('status').filter({ hasText: 'Sign-in could not continue.' }).waitFor();
+
     const abandoned = await context.newPage();
     await abandoned.goto(rp.begin('new').address);
     await abandoned.frameLocator('iframe').locator('#username').waitFor();
+    await failedPage.close();
     await alicePage.goto(alice.address);
     await alicePage.getByRole('status').waitFor();
     await abandoned.close();
@@ -282,24 +360,36 @@ async function run(binary) {
       return locks.pending.some(lock => lock.name === 'idmux:interactive-login');
     });
     assert.equal(await bobPage.locator('iframe').count(), 0);
+    assert.equal(usedReplicas.size, 2, 'both live replicas must handle traffic');
+    const firstReplica = proxies.findIndex(proxy => proxy.port === loginReplicas.get(alice.state));
+    assert.ok(firstReplica >= 0, 'test did not see the first login reach a replica');
+    await proxies[firstReplica].stop();
     await submitLogin(alicePage, 'alice');
     const aliceResult = await rp.finish(alicePage, alice);
     assert.equal(aliceResult.profile.preferred_username, 'alice');
     assert.deepEqual(await slots(context), [0], 'first login did not create slot 0');
 
     await submitLogin(bobPage, 'bob');
-    const bobResult = await rp.finish(bobPage, bob);
-    assert.equal(bobResult.profile.preferred_username, 'bob');
+    const firstBobResult = await rp.finish(bobPage, bob);
+    assert.equal(firstBobResult.profile.preferred_username, 'bob');
     assert.deepEqual(await slots(context), [0, 1], 'second login did not keep both slots');
-    assert.ok(cookieNames.has('IDMUX_SESSION'), 'the proxy did not set a composite cookie');
 
     assert.equal((await silentLogin(alicePage, rp, '0')).profile.preferred_username, 'alice');
     assert.equal((await silentLogin(bobPage, rp, '1')).profile.preferred_username, 'bob');
+    const bobAgain = rp.begin('1', 'login');
+    await bobPage.goto(bobAgain.address);
+    await submitLogin(bobPage, 'bob');
+    const bobResult = await rp.finish(bobPage, bobAgain);
+    assert.equal(bobResult.profile.preferred_username, 'bob');
+    assert.deepEqual(await slots(context), [0, 1], 'signing in again did not reuse slot 1');
+    assert.equal((await silentLogin(alicePage, rp, '0')).profile.preferred_username, 'alice');
     const aliceRefresh = await refresh(aliceResult);
     assert.equal((await userinfo(aliceRefresh.access_token)).sub, aliceResult.profile.sub);
 
-    assert.equal(usedReplicas.size, 2, 'both live replicas must handle traffic');
-    await proxies[0].stop();
+    const restarted = startProxy(binary, replicaPorts[firstReplica], key);
+    proxies[firstReplica] = restarted;
+    await waitFor('http://127.0.0.1:' + restarted.port + '/__idmux/readyz', 'restarted IdMux replica', restarted);
+    await proxies[1 - firstReplica].stop();
     assert.deepEqual(await slots(context), [0, 1], 'replica switch lost the session list');
     assert.equal((await silentLogin(alicePage, rp, '0')).profile.preferred_username, 'alice');
     assert.equal((await silentLogin(bobPage, rp, '1')).profile.preferred_username, 'bob');
@@ -316,9 +406,8 @@ async function run(binary) {
     });
     assert.equal(revoked.status, 400, 'logged-out account still had a valid refresh token');
     assert.equal((await revoked.json()).error, 'invalid_grant');
-    assert.ok(!cookieNames.has('KEYCLOAK_IDENTITY'), 'an identity cookie reached the browser');
-    console.log('Browser Set-Cookie names:', [...cookieNames].sort().join(', '));
-    console.log('Keycloak OIDC passed: two sessions, account switching, refresh, replica failover, and targeted logout.');
+    assertCookieFlows(browserCookies, keycloakCookies);
+    console.log('Keycloak OIDC passed: two sessions, account switching, reauthentication, refresh, replica failover, and targeted logout.');
   } finally {
     await browser?.close();
     await Promise.all(proxies.map(proxy => proxy.stop()));
