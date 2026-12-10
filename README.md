@@ -81,6 +81,8 @@ secret manager. Never commit the key.
 | `IDMUX_MAX_SESSIONS` | `8` | Maximum sessions held in one cookie. |
 | `IDMUX_MAX_REQUEST_BODY_BYTES` | `1048576` | Maximum request body size, from 1 byte to 1 GiB. |
 | `IDMUX_UPSTREAM_TIMEOUT` | `45s` | Maximum time for one request to the IdP, from 1 second to 5 minutes. |
+| `IDMUX_FRESH_LOGIN_PATH` | empty | Form submission path for a fresh login when no account is selected. |
+| `IDMUX_LOGIN_START_PATH` | empty | Authorization path for the optional browser login queue. |
 | `IDMUX_LOGOUT_PATH_PREFIX` | `/protocol/openid-connect/logout` | IdP logout path prefix. |
 | `IDMUX_TRUSTED_ORIGINS` | empty | Comma-separated origins allowed for the account list API. |
 

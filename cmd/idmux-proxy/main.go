@@ -40,6 +40,8 @@ func main() {
 		MaxRequestBodyBytes: cfg.MaxRequestBodyBytes,
 		UpstreamTimeout:     cfg.UpstreamTimeout,
 		LogoutPathPrefix:    cfg.LogoutPathPrefix,
+		FreshLoginPath:      cfg.FreshLoginPath,
+		LoginStartPath:      cfg.LoginStartPath,
 		ControlPathPrefix:   cfg.ControlPathPrefix,
 		TrustedOrigins:      cfg.TrustedOrigins,
 		Logger:              logger,

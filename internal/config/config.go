@@ -39,6 +39,8 @@ type Config struct {
 	MaxSessions         int
 	MaxRequestBodyBytes int64
 	LogoutPathPrefix    string
+	FreshLoginPath      string
+	LoginStartPath      string
 	ControlPathPrefix   string
 	TrustedOrigins      []string
 }
@@ -110,6 +112,8 @@ func Load() (Config, error) {
 		MaxSessions:         maxSessions,
 		MaxRequestBodyBytes: maxRequestBody,
 		LogoutPathPrefix:    readString("IDMUX_LOGOUT_PATH_PREFIX", "/protocol/openid-connect/logout"),
+		FreshLoginPath:      strings.TrimSpace(os.Getenv("IDMUX_FRESH_LOGIN_PATH")),
+		LoginStartPath:      strings.TrimSpace(os.Getenv("IDMUX_LOGIN_START_PATH")),
 		ControlPathPrefix:   readString("IDMUX_CONTROL_PATH_PREFIX", "/__idmux"),
 		TrustedOrigins:      readList("IDMUX_TRUSTED_ORIGINS"),
 	}, nil

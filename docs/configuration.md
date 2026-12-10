@@ -25,6 +25,8 @@ must decode to exactly 32 bytes.
 | `IDMUX_MAX_REQUEST_BODY_BYTES` | `1048576` | Maximum request body size, from 1 byte to 1 GiB. |
 | `IDMUX_UPSTREAM_TIMEOUT` | `45s` | Maximum time for one request to the IdP, from 1 second to 5 minutes. |
 | `IDMUX_LOGOUT_PATH_PREFIX` | IdP logout path | Path used for targeted logout. |
+| `IDMUX_FRESH_LOGIN_PATH` | empty | Exact form path. A POST without a selector starts a new session. |
+| `IDMUX_LOGIN_START_PATH` | empty | Exact authorization path for queued browser logins. Also set `IDMUX_FRESH_LOGIN_PATH`. |
 | `IDMUX_CONTROL_PATH_PREFIX` | `/__idmux` | Path for health, sessions, and metrics endpoints. |
 | `IDMUX_TRUSTED_ORIGINS` | empty | Comma-separated browser origins for the session list. |
 
