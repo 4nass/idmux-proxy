@@ -33,8 +33,9 @@ The proxy has no database, Redis, shared memory state, or user session cache.
 All session selection state is inside the authenticated encrypted cookie. This
 allows several proxy replicas to run behind a load balancer.
 
-The proxy keeps only immutable process configuration and initialized crypto
-objects in memory. Per-request data lives in the request context.
+The proxy keeps process configuration, initialized crypto objects, and bounded
+aggregate metrics in memory. Metrics hold no session or user data. Per-request
+data lives in the request context.
 
 ## Responsibility boundary
 
@@ -44,7 +45,10 @@ The proxy only handles:
 - session index selection;
 - encrypted session state;
 - response cookie capture;
-- targeted logout routing.
+- targeted logout routing;
+- an optional browser queue for same-origin password forms. The browser holds
+  a Web Lock through the login redirect. The proxy processes the response
+  cookies before the browser opens the next form.
 
 The proxy never:
 

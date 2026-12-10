@@ -6,20 +6,30 @@ title: Operations
 
 ## Production requirements
 
-- Run the proxy and IdP over TLS.
+- Run the public browser connection and IdP upstream over TLS. If an ingress
+  terminates TLS, restrict the internal ingress-to-proxy hop; use mesh mTLS when
+  that hop must also be encrypted. IdMux does not serve TLS itself.
 - Keep `IDMUX_COOKIE_SECURE=true`.
-- Store `IDMUX_ENCRYPTION_KEY` in a secret manager.
+- Store the key in a secret manager and mount it with `IDMUX_ENCRYPTION_KEY_FILE`.
 - Use a short `IDMUX_SESSION_TTL`.
+- Set `IDMUX_MAX_REQUEST_BODY_BYTES` to the smallest size that fits the IdP flow.
+- Set `IDMUX_UPSTREAM_TIMEOUT` to a value that fits the IdP flow and stays below
+  the deployment's response timeout.
 - Restrict network access to the proxy and upstream.
 - Set `IDMUX_TRUSTED_ORIGINS` for the public browser origin.
 - Test login, callback, token refresh, account switching, and logout with the
   exact IdP version used in production.
+
+See the [deployment guide](deployment.md) for Docker and Kubernetes examples,
+image pinning, probes, and network policy notes.
 
 ## Key rotation
 
 Use a secret manager. In the steps below, A and B are key labels, not key
 values. Each key must be 32 random bytes, stored in base64. All replicas must
 use the same session policy and have clocks that agree.
+Set the active key with either `IDMUX_ENCRYPTION_KEY` or a mounted file at
+`IDMUX_ENCRYPTION_KEY_FILE`, never both.
 
 Monitor clock offset before and during rollout. If a replica reports
 `session clock is behind`, check its time source and the writers' clocks.

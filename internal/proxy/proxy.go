@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"log/slog"
+	"mime"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -13,38 +16,47 @@ import (
 	"strings"
 	"time"
 
+	"github.com/4nass/idmux-proxy/internal/config"
 	"github.com/4nass/idmux-proxy/internal/session"
 )
 
 type Config struct {
-	IDPCookieName     string
-	SessionCookieName string
-	CookieKeys        [][]byte
-	CookieSecure      bool
-	CookieSameSite    string
-	SessionTTL        time.Duration
-	MaxSessions       int
-	LogoutPathPrefix  string
-	ControlPathPrefix string
-	TrustedOrigins    []string
-	Logger            *slog.Logger
+	IDPCookieName       string
+	SessionCookieName   string
+	CookieKeys          [][]byte
+	CookieSecure        bool
+	CookieSameSite      string
+	SessionTTL          time.Duration
+	MaxSessions         int
+	MaxRequestBodyBytes int64
+	UpstreamTimeout     time.Duration
+	LogoutPathPrefix    string
+	FreshLoginPath      string
+	LoginStartPath      string
+	ControlPathPrefix   string
+	TrustedOrigins      []string
+	Logger              *slog.Logger
 }
 
 type Handler struct {
-	cfg    Config
-	sealer *session.Sealer
-	proxy  *httputil.ReverseProxy
-	logger *slog.Logger
-	now    func() time.Time
+	cfg     Config
+	sealer  *session.Sealer
+	proxy   *httputil.ReverseProxy
+	logger  *slog.Logger
+	metrics *proxyMetrics
+	now     func() time.Time
 }
 
 var errExpiredInFlight = errors.New("session expired during the upstream request")
 
 type requestState struct {
-	state   session.State
-	target  session.Target
-	logout  bool
-	changed bool
+	state             session.State
+	target            session.Target
+	logout            bool
+	changed           bool
+	queuedFrame       bool
+	dropClientCookies bool
+	upstreamError     bool
 }
 
 type requestStateKey struct{}
@@ -81,8 +93,33 @@ func New(upstream *url.URL, cfg Config) (*Handler, error) {
 		return nil, errors.New("cookie SameSite=none requires secure cookies")
 	}
 	cfg.CookieSameSite = sameSite
+	if cfg.LoginStartPath != "" && (cfg.FreshLoginPath == "" || cfg.FreshLoginPath == cfg.LoginStartPath) {
+		return nil, errors.New("login queue needs separate authorization and form paths")
+	}
+	for _, path := range []string{cfg.FreshLoginPath, cfg.LoginStartPath} {
+		if path == "" {
+			continue
+		}
+		parsed, err := url.ParseRequestURI(path)
+		if err != nil || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") ||
+			parsed.Path != path || parsed.EscapedPath() != path {
+			return nil, errors.New("login paths must be absolute URL paths without encoding or a query")
+		}
+	}
 	if err := session.ValidateLimits(cfg.SessionTTL, cfg.MaxSessions); err != nil {
 		return nil, err
+	}
+	if cfg.UpstreamTimeout == 0 {
+		cfg.UpstreamTimeout = config.DefaultUpstreamTimeout
+	}
+	if cfg.UpstreamTimeout < config.MinUpstreamTimeout || cfg.UpstreamTimeout > config.MaxUpstreamTimeout {
+		return nil, errors.New("upstream timeout must be between 1 second and 5 minutes")
+	}
+	if cfg.MaxRequestBodyBytes == 0 {
+		cfg.MaxRequestBodyBytes = config.DefaultMaxRequestBodyBytes
+	}
+	if cfg.MaxRequestBodyBytes < 1 || cfg.MaxRequestBodyBytes > config.MaxRequestBodyBytes {
+		return nil, errors.New("maximum request body size must be between 1 byte and 1 GiB")
 	}
 	sealer, err := session.NewSealer(cfg.CookieKeys...)
 	if err != nil {
@@ -93,8 +130,10 @@ func New(upstream *url.URL, cfg Config) (*Handler, error) {
 		logger = slog.Default()
 	}
 
-	h := &Handler{cfg: cfg, sealer: sealer, logger: logger, now: time.Now}
-	reverseProxy := &httputil.ReverseProxy{}
+	h := &Handler{cfg: cfg, sealer: sealer, logger: logger, metrics: &proxyMetrics{}, now: time.Now}
+	// ReverseProxy may put raw transport error text in its own logs. Only
+	// emit the safe, request-scoped events below and in the measured transport.
+	reverseProxy := &httputil.ReverseProxy{ErrorLog: log.New(io.Discard, "", 0)}
 	reverseProxy.Rewrite = func(proxyRequest *httputil.ProxyRequest) {
 		proxyRequest.SetURL(upstream)
 		req := proxyRequest.Out
@@ -102,8 +141,11 @@ func New(upstream *url.URL, cfg Config) (*Handler, error) {
 		if value == nil {
 			return
 		}
-
 		clientCookies := req.Cookies()
+		if value.dropClientCookies {
+			// An abandoned login may have left an IdP transaction cookie.
+			clientCookies = nil
+		}
 		forwardCookies := make([]string, 0, len(clientCookies)+1)
 		for _, cookie := range clientCookies {
 			if cookie.Name == h.cfg.IDPCookieName || cookie.Name == h.cfg.SessionCookieName {
@@ -121,8 +163,12 @@ func New(upstream *url.URL, cfg Config) (*Handler, error) {
 		} else {
 			req.Header.Set("Cookie", strings.Join(forwardCookies, "; "))
 		}
+		req.Header.Set("X-Request-ID", requestLogFrom(req.Context()).id)
 		canonicalizeRoutingQuery(req.URL, value.target)
 		removeSensitiveBoundaryHeaders(req.Header)
+	}
+	reverseProxy.Transport = measuredTransport{
+		next: http.DefaultTransport, metrics: h.metrics, onBodyReadError: h.logUpstreamBodyError,
 	}
 	reverseProxy.ModifyResponse = h.modifyResponse
 	reverseProxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
@@ -134,7 +180,18 @@ func New(upstream *url.URL, cfg Config) (*Handler, error) {
 			writeSafeError(w, http.StatusServiceUnavailable, "session clock is not ready")
 			return
 		}
-		h.logger.Error("upstream request failed", "path", safeRequestPath(r))
+		var maxBytesError *http.MaxBytesError
+		if errors.As(err, &maxBytesError) {
+			writeSafeError(w, http.StatusRequestEntityTooLarge, "request body is too large")
+			return
+		}
+		recordUpstreamError(r, h.metrics)
+		fields := requestLogFrom(r.Context())
+		h.logger.Error("upstream request failed",
+			"event", "upstream_error",
+			"request_id", fields.id,
+			"path", fields.path,
+			"status", http.StatusBadGateway)
 		writeSafeError(w, http.StatusBadGateway, "upstream request failed")
 	}
 	h.proxy = reverseProxy
@@ -152,42 +209,130 @@ func validCookieName(name string) bool {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if h.serveControl(w, r) {
+	requestID, err := newRequestID()
+	if err != nil {
+		writeSafeError(w, http.StatusInternalServerError, "request could not be processed")
+		return
+	}
+	started := time.Now()
+	observed := &observedResponseWriter{ResponseWriter: w, status: http.StatusOK, requestID: requestID}
+	fields := requestLogFields{id: requestID, path: safeLogPath(r, h.cfg)}
+	r = r.WithContext(context.WithValue(r.Context(), requestLogKey{}, fields))
+	logoutRequest := isLogoutPath(r.URL.Path, h.cfg.LogoutPathPrefix)
+	if logoutRequest {
+		h.metrics.logouts.Add(1)
+	}
+	var targetIndex *int
+	var routingOutcome string
+	defer func() {
+		duration := time.Since(started)
+		h.metrics.requests.Add(1)
+		h.metrics.requestDuration.observe(duration)
+		attributes := []any{
+			"event", "request_completed",
+			"request_id", requestID,
+			"method", safeMethod(r.Method),
+			"path", fields.path,
+			"status", observed.status,
+			"duration_ms", duration.Milliseconds(),
+		}
+		if targetIndex != nil {
+			attributes = append(attributes, "session_index", *targetIndex)
+		}
+		if routingOutcome != "" {
+			attributes = append(attributes, "routing_outcome", routingOutcome)
+		}
+		h.logger.Info("request completed", attributes...)
+	}()
+	if r.ContentLength > h.cfg.MaxRequestBodyBytes {
+		writeSafeError(observed, http.StatusRequestEntityTooLarge, "request body is too large")
+		return
+	}
+	r.Body = http.MaxBytesReader(observed, r.Body, h.cfg.MaxRequestBodyBytes)
+	if h.serveControl(observed, r) {
 		return
 	}
 
 	state, err := h.readState(r)
 	if err != nil {
-		h.cookieErrorResponse(w, r, err)
+		h.cookieErrorResponse(observed, r, err)
 		return
 	}
 
-	requestedTarget, err := session.ResolveTarget(r)
-	if err != nil {
-		h.logger.Warn("invalid session routing input", "path", r.URL.Path, "error", err.Error())
-		requestedTarget = session.Target{Index: 0}
-	}
-	target, fallback := fallbackTarget(requestedTarget, state)
+	target, fallback, routingErr := h.resolveTarget(r, state, logoutRequest)
 	if fallback {
-		h.logger.Info("used deterministic session fallback", "path", r.URL.Path, "index", target.Index, "new", target.New)
+		h.metrics.fallbacks.Add(1)
+		routingOutcome = "fallback"
 	}
-	if err := validateTarget(target, state, h.cfg.MaxSessions); err != nil {
-		writeSafeError(w, http.StatusBadRequest, "invalid session target")
+	if routingErr != nil || validateTarget(target, state, h.cfg.MaxSessions) != nil {
+		routingOutcome = "rejected"
+		writeSafeError(observed, http.StatusBadRequest, "invalid session target")
 		return
 	}
+	if !target.New {
+		index := target.Index
+		targetIndex = &index
+	}
+
+	start := h.loginStart(r)
+	if start && queueNavigation(r) {
+		writeLoginQueue(observed, h.cfg.FreshLoginPath, targetSelector(target))
+		return
+	}
+	frame := h.cfg.LoginStartPath != "" && loginFrame(r) &&
+		((start && queueAuthorization(r)) || (h.freshLoginForm(r) && r.URL.Query().Get("authuser") != ""))
 
 	request := &requestState{
-		state:  state,
-		target: target,
-		logout: h.isLogoutPath(r.URL.Path),
+		queuedFrame:       frame,
+		dropClientCookies: frame && start && target.New,
+		state:             state,
+		target:            target,
+		logout:            logoutRequest,
 	}
-	if !target.New && state.ActiveIndex != target.Index {
+	if !logoutRequest && !target.New && state.ActiveIndex != target.Index {
 		request.state.ActiveIndex = target.Index
 		request.changed = true
 	}
 
-	requestContext := context.WithValue(r.Context(), requestStateKey{}, request)
-	h.proxy.ServeHTTP(w, r.Clone(requestContext))
+	requestContext, cancel := context.WithTimeout(r.Context(), h.cfg.UpstreamTimeout)
+	defer cancel()
+	requestContext = context.WithValue(requestContext, requestStateKey{}, request)
+	h.proxy.ServeHTTP(observed, r.Clone(requestContext))
+}
+
+func (h *Handler) freshLoginForm(r *http.Request) bool {
+	return h.cfg.FreshLoginPath != "" && r.Method == http.MethodPost && r.URL.Path == h.cfg.FreshLoginPath
+}
+
+func (h *Handler) resolveTarget(r *http.Request, state session.State, logout bool) (session.Target, bool, error) {
+	freshForm := h.freshLoginForm(r)
+	if freshForm || logout {
+		// Choose the default only when the caller omitted both selectors.
+		missing := session.Target{}
+		switch {
+		case freshForm || state.ActiveCount() == 0:
+			missing = session.Target{New: true, Index: -1}
+		case state.ActiveCount() > 1:
+			missing = session.Target{Index: -1} // Logout needs an explicit account.
+		}
+		target, err := session.ResolveTargetWithDefault(r, missing)
+		if err == nil && logout && target.New && state.ActiveCount() > 0 {
+			return session.Target{}, false, errors.New("logout requires an existing session")
+		}
+		return target, false, err
+	}
+
+	target, err := session.ResolveTarget(r)
+	if err != nil {
+		fields := requestLogFrom(r.Context())
+		h.logger.Warn("invalid session routing input", "event", "invalid_routing_input", "request_id", fields.id, "path", fields.path)
+		if h.loginStart(r) {
+			return session.Target{}, false, err
+		}
+		target = session.Target{Index: 0}
+	}
+	target, fallback := fallbackTarget(target, state)
+	return target, fallback || err != nil, nil
 }
 
 func (h *Handler) readState(r *http.Request) (session.State, error) {
@@ -196,9 +341,14 @@ func (h *Handler) readState(r *http.Request) (session.State, error) {
 		return session.NewState(), nil
 	}
 	if err != nil {
+		h.metrics.invalidCookies.Add(1)
 		return session.State{}, err
 	}
-	return h.sealer.Open(cookie.Value, h.cfg.MaxSessions, h.cfg.SessionTTL, h.now())
+	state, err := h.sealer.Open(cookie.Value, h.cfg.MaxSessions, h.cfg.SessionTTL, h.now())
+	if err != nil && !errors.Is(err, session.ErrCookieNotYetValid) {
+		h.metrics.invalidCookies.Add(1)
+	}
+	return state, err
 }
 
 func fallbackTarget(target session.Target, state session.State) (session.Target, bool) {
@@ -231,13 +381,17 @@ func (h *Handler) modifyResponse(response *http.Response) error {
 	if response.Request == nil {
 		return errors.New("upstream response has no request")
 	}
+	if response.StatusCode == http.StatusSwitchingProtocols {
+		// ReverseProxy writes upgrades directly to the hijacked connection.
+		response.Header.Set("X-Request-ID", requestLogFrom(response.Request.Context()).id)
+	}
 	request, _ := response.Request.Context().Value(requestStateKey{}).(*requestState)
 	if request == nil {
 		return nil
 	}
 	state := request.state.Clone()
 	changed := request.changed
-	if request.logout && !request.target.New {
+	if request.logout && !request.target.New && response.StatusCode == http.StatusNoContent {
 		changed = state.Remove(request.target.Index) || changed
 	}
 
@@ -257,9 +411,15 @@ func (h *Handler) modifyResponse(response *http.Response) error {
 		if !ok {
 			return errors.New("upstream returned an invalid IdP Set-Cookie header")
 		}
+		if request.logout {
+			if !request.target.New && isDeletionCookie(parsed) && logoutCanClearSlot(response) {
+				changed = state.Remove(request.target.Index) || changed
+			}
+			continue
+		}
 		changed = true
-		if request.logout || isDeletionCookie(parsed) {
-			if !request.logout && !request.target.New {
+		if isDeletionCookie(parsed) {
+			if !request.target.New {
 				state.Remove(request.target.Index)
 			}
 			continue
@@ -307,13 +467,33 @@ func (h *Handler) modifyResponse(response *http.Response) error {
 	for _, raw := range outgoing {
 		response.Header.Add("Set-Cookie", raw)
 	}
+	if request.queuedFrame {
+		frameRedirect(response)
+	}
 	return nil
 }
 
+func controlRoute(path, prefix string) string {
+	if route, ok := strings.CutPrefix(path, strings.TrimRight(prefix, "/")); ok {
+		switch route {
+		case "/healthz", "/readyz", "/sessions", "/metrics":
+			return route
+		}
+	}
+	return ""
+}
+
 func (h *Handler) serveControl(w http.ResponseWriter, r *http.Request) bool {
-	prefix := strings.TrimRight(h.cfg.ControlPathPrefix, "/")
-	switch r.URL.Path {
-	case prefix + "/healthz", prefix + "/readyz":
+	route := controlRoute(r.URL.Path, h.cfg.ControlPathPrefix)
+	if route == "" {
+		return false
+	}
+	if len(r.Header.Values("Origin")) > 1 || len(r.Header.Values("Referer")) > 1 {
+		writeSafeError(w, http.StatusForbidden, "origin is not trusted")
+		return true
+	}
+	switch route {
+	case "/healthz", "/readyz":
 		if r.Method != http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return true
@@ -321,13 +501,21 @@ func (h *Handler) serveControl(w http.ResponseWriter, r *http.Request) bool {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
-		return true
-	case prefix + "/sessions":
+	case "/sessions":
 		h.serveSessions(w, r)
-		return true
-	default:
-		return false
+	case "/metrics":
+		h.serveMetrics(w, r)
 	}
+	return true
+}
+
+func (h *Handler) serveMetrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeSafeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	h.metrics.writePrometheus(w)
 }
 
 func (h *Handler) serveSessions(w http.ResponseWriter, r *http.Request) {
@@ -372,14 +560,7 @@ func (h *Handler) serveSessions(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) allowedOrigin(r *http.Request) bool {
 	for _, header := range []string{"Origin", "Referer"} {
-		values := r.Header.Values(header)
-		if len(values) > 1 {
-			return false
-		}
-		if len(values) == 0 {
-			continue
-		}
-		value := strings.TrimSpace(values[0])
+		value := strings.TrimSpace(r.Header.Get(header))
 		if value == "" {
 			continue
 		}
@@ -403,15 +584,22 @@ func (h *Handler) allowedOrigin(r *http.Request) bool {
 }
 
 func (h *Handler) cookieErrorResponse(w http.ResponseWriter, r *http.Request, err error) {
+	fields := requestLogFrom(r.Context())
 	if errors.Is(err, session.ErrCookieNotYetValid) {
-		h.logger.Warn("session clock is behind", "path", r.URL.Path)
+		h.logger.Warn("session clock is behind",
+			"event", "session_clock_behind",
+			"request_id", fields.id,
+			"path", fields.path)
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
 			w.Header().Set("Retry-After", "1")
 		}
 		writeSafeError(w, http.StatusServiceUnavailable, "session clock is not ready")
 		return
 	}
-	h.logger.Warn("invalid session cookie", "path", r.URL.Path, "error", err.Error())
+	h.logger.Warn("invalid session cookie",
+		"event", "invalid_cookie",
+		"request_id", fields.id,
+		"path", fields.path)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Add("Set-Cookie", h.expireCookie().String())
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
@@ -472,8 +660,8 @@ func sameSite(value string) http.SameSite {
 	}
 }
 
-func (h *Handler) isLogoutPath(path string) bool {
-	prefix := strings.TrimRight(h.cfg.LogoutPathPrefix, "/")
+func isLogoutPath(path, prefix string) bool {
+	prefix = strings.TrimRight(prefix, "/")
 	return prefix != "" && (path == prefix || strings.HasPrefix(path, prefix+"/"))
 }
 
@@ -492,6 +680,19 @@ func parseSetCookie(raw string) (*http.Cookie, bool) {
 
 func isDeletionCookie(cookie *http.Cookie) bool {
 	return cookie.Value == "" || cookie.MaxAge < 0 || (!cookie.Expires.IsZero() && cookie.Expires.Before(time.Now()))
+}
+
+func logoutCanClearSlot(response *http.Response) bool {
+	switch response.StatusCode {
+	case http.StatusFound, http.StatusSeeOther:
+		return response.Header.Get("Location") != ""
+	case http.StatusOK:
+		// An HTML response may still ask the user to confirm logout.
+		mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
+		return err == nil && (mediaType == "application/json" || mediaType == "text/plain")
+	default:
+		return false
+	}
 }
 
 func containsCookiesDirective(values []string) bool {
@@ -522,19 +723,16 @@ func removeSensitiveBoundaryHeaders(header http.Header) {
 
 func canonicalizeRoutingQuery(requestURL *url.URL, target session.Target) {
 	query := requestURL.Query()
-	value := strconv.Itoa(target.Index)
-	if target.New {
-		value = "new"
-	}
-	query.Set("authuser", value)
+	query.Del("__idmux_login_frame")
+	query.Set("authuser", targetSelector(target))
 	requestURL.RawQuery = query.Encode()
 }
 
-func safeRequestPath(r *http.Request) string {
-	if r == nil || r.URL == nil {
-		return ""
+func targetSelector(target session.Target) string {
+	if target.New {
+		return "new"
 	}
-	return r.URL.Path
+	return strconv.Itoa(target.Index)
 }
 
 func writeSafeError(w http.ResponseWriter, status int, message string) {
