@@ -26,17 +26,20 @@ For a realm called `my-realm`, set:
 Start a new account at the authorization endpoint with `authuser=new`. Use
 `authuser=0` and `authuser=1` on later authorization requests to select an
 account. Keycloak does not copy the selector into its login form action.
-A form POST with no selector starts a new slot. An explicit index selects an
-existing slot. Invalid or conflicting selectors receive HTTP 400.
+The browser queue adds it back before submitting the form, so signing in
+again can reuse the selected slot. Outside the queue, a form POST without a
+selector starts a new slot. Invalid or conflicting selectors on the configured
+authorization and login form paths receive HTTP 400.
 
 For browser logout in this profile, send the slot index and the matching
 `id_token_hint` in the RP-initiated logout request. The client is responsible
-for using the index and ID token from the same login.
+for using the index and ID token from the same login. A confirmation page or
+a redirect without a cookie deletion does not remove a slot.
 
 ## Cookie handling
 
-The test records cookie names from response headers. These are the cookies
-in the tested username and password flow.
+The test records cookie names sent to and returned by Keycloak for each step.
+It also checks which cookies the browser sees. It never records values.
 
 | Cookie | Role in the flow |
 | --- | --- |
@@ -62,28 +65,31 @@ bash integration/keycloak/run.sh
 
 On Linux, install Chromium's system libraries with
 `npm --prefix integration/keycloak exec -- playwright install --with-deps chromium`
-if they are missing. The test uses local ports 19000 through 19003 and 19080.
+if they are missing. The test uses local ports 19000 through 19004 and 19080.
 It starts a pinned Keycloak container with a test realm and two local IdMux
 processes, then cleans up that Compose project when it ends. The realm and
 its example credentials are only for this loopback test fixture.
 
-The case starts a second login while the first form is open and checks that
-closing an unfinished tab releases the next one. It checks both account
-callbacks, silent sign-in for both slots, code
-exchange, token refresh, UserInfo, switching to the second proxy after the
-first stops, and logout for only one account. It also checks that Keycloak
-rejects token refresh for the logged-out account.
+The test stops one proxy while the first login form is open and the second
+tab is waiting. It also checks that a failed login or a closed tab releases
+the next one. It checks both callbacks, signing in again to the same slot,
+code exchange, token refresh, and UserInfo. It switches proxies again after
+the slots are active and checks that logout keeps the other slot and revokes
+refresh for the signed-out account.
 
 ## Limits of this profile
 
-With both paths configured, a top-level browser request for a new account in
-code flow with an HTTP or HTTPS query callback opens a waiting page. Use HTTPS
+With both paths configured, a top-level browser request with an explicit
+account selector in code flow with an HTTP or HTTPS query callback opens a
+waiting page. Silent sign-in (`prompt=none`) does not use the queue. Use HTTPS
 for the callback in production. The page holds a
 [Web Lock](https://www.w3.org/TR/web-locks/) on the proxy origin while the
 user signs in inside a same-origin frame. The second tab opens its form
-automatically after the first callback or when the first tab closes. The
-client receives the redirect in the top-level tab. Each queued authorization
-starts with an empty upstream Cookie header so Keycloak creates a new login
+automatically after the first callback, a login page that cannot be used,
+or when the first tab closes. A wrong password can still be retried if the
+login form stays open. The client receives the redirect in the top-level tab.
+Each queued authorization for a new account starts without an upstream Cookie
+header so Keycloak creates a new login
 transaction even after a tab was closed. Subsequent requests carry the new
 transaction cookies. The IdP must allow its
 login page to be framed by the same origin.

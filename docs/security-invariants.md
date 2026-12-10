@@ -32,7 +32,10 @@ errors, key rotation, and concurrent requests.
   failed upstream response keeps the selected slot.
 - A captured `Set-Cookie` changes only the selected session slot.
 - Logout removes only the selected slot and keeps other stable indexes unchanged.
-- Ordinary requests with repeated routing selectors follow the fallback rule.
+- The configured login start path rejects invalid selectors. Other proxy
+  requests outside login and logout follow the normal fallback rule.
+- Logout removes a slot after HTTP 204. A 302/303 redirect or a plain text or
+  JSON HTTP 200 response must also clear the upstream identity cookie.
 - The proxy sends one canonical `authuser` value upstream.
 
 ## Runtime safety
