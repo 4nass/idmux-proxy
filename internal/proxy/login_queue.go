@@ -19,6 +19,10 @@ func (h *Handler) loginStart(r *http.Request) bool {
 }
 
 func queueNavigation(r *http.Request) bool {
+	return r.Header.Get("Sec-Fetch-Dest") == "document" && queueAuthorization(r)
+}
+
+func queueAuthorization(r *http.Request) bool {
 	query := r.URL.Query()
 	mode := query.Get("response_mode")
 	callback, err := url.Parse(query.Get("redirect_uri"))
@@ -26,7 +30,7 @@ func queueNavigation(r *http.Request) bool {
 		(callback.Scheme != "http" && callback.Scheme != "https") {
 		return false
 	}
-	return r.Header.Get("Sec-Fetch-Dest") == "document" && query.Get("authuser") == "new" &&
+	return query.Get("authuser") != "" &&
 		query.Get("response_type") == "code" && (mode == "" || mode == "query") &&
 		query.Get("prompt") != "none"
 }
@@ -36,7 +40,7 @@ func loginFrame(r *http.Request) bool {
 		r.URL.Query().Get("__idmux_login_frame") == "1"
 }
 
-func writeLoginQueue(w http.ResponseWriter, formPath string) {
+func writeLoginQueue(w http.ResponseWriter, formPath, selector string) {
 	nonce := rand.Text()
 	header := w.Header()
 	header.Set("Content-Security-Policy", "default-src 'none'; script-src 'nonce-"+nonce+"'; style-src 'nonce-"+nonce+"'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
@@ -45,7 +49,12 @@ func writeLoginQueue(w http.ResponseWriter, formPath string) {
 	header.Set("Cache-Control", "no-store")
 	header.Set("Referrer-Policy", "no-referrer")
 	header.Set("X-Content-Type-Options", "nosniff")
-	_, _ = io.WriteString(w, strings.NewReplacer("IDMUX_NONCE", nonce, "IDMUX_FORM_PATH", html.EscapeString(formPath)).Replace(loginQueuePage))
+	page := strings.NewReplacer(
+		"IDMUX_NONCE", nonce,
+		"IDMUX_FORM_PATH", html.EscapeString(formPath),
+		"IDMUX_LOGIN_TARGET", html.EscapeString(selector),
+	).Replace(loginQueuePage)
+	_, _ = io.WriteString(w, page)
 }
 
 // Let the coordinator finish the RP callback as a top-level navigation.

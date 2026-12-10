@@ -15,6 +15,11 @@ func TestQueuedBrowserFlow(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		requests <- observed{r.URL.Path, q.Get("authuser"), q.Get("__idmux_login_frame"), r.Header.Get("Cookie")}
+		if q.Get("prompt") == "none" {
+			w.Header().Set("Location", redirect)
+			w.WriteHeader(http.StatusFound)
+			return
+		}
 		if r.URL.Path == "/form" {
 			w.Header().Set("Set-Cookie", "idp=test; Path=/")
 			w.Header().Set("Location", redirect)
@@ -47,7 +52,7 @@ func TestQueuedBrowserFlow(t *testing.T) {
 		want                observed
 	}{
 		{http.MethodGet, auth + "&__idmux_login_frame=1", "transaction=old", observed{"/auth", "new", "", ""}},
-		{http.MethodPost, "/form?__idmux_login_frame=1", "transaction=current", observed{"/form", "new", "", "transaction=current"}},
+		{http.MethodPost, "/form?authuser=new&__idmux_login_frame=1", "transaction=current", observed{"/form", "new", "", "transaction=current"}},
 	} {
 		req := httptest.NewRequest(step.method, step.url, nil)
 		req.Header.Set("Sec-Fetch-Dest", "iframe")
@@ -71,6 +76,18 @@ func TestQueuedBrowserFlow(t *testing.T) {
 				t.Fatal("expected a private, escaped callback for the waiting page")
 			}
 		}
+	}
+
+	silent := httptest.NewRequest(http.MethodGet, auth+"&prompt=none&__idmux_login_frame=1", nil)
+	silent.Header.Set("Sec-Fetch-Dest", "iframe")
+	silent.Header.Set("Sec-Fetch-Site", "same-origin")
+	response := httptest.NewRecorder()
+	h.ServeHTTP(response, silent)
+	if response.Code != http.StatusFound || response.Header().Get("Location") != redirect {
+		t.Fatal("silent sign-in must keep the original redirect")
+	}
+	if len(requests) != 1 || (<-requests).marker != "" {
+		t.Fatal("the queue marker must not reach the upstream")
 	}
 }
 

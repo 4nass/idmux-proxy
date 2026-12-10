@@ -46,13 +46,13 @@ type Handler struct {
 }
 
 type requestState struct {
-	state         session.State
-	target        session.Target
-	logout        bool
-	changed       bool
-	queuedFrame   bool
-	cleanStart    bool
-	upstreamError bool
+	state             session.State
+	target            session.Target
+	logout            bool
+	changed           bool
+	queuedFrame       bool
+	dropClientCookies bool
+	upstreamError     bool
 }
 
 type requestStateKey struct{}
@@ -141,7 +141,7 @@ func New(upstream *url.URL, cfg Config) (*Handler, error) {
 			return
 		}
 		clientCookies := req.Cookies()
-		if value.cleanStart {
+		if value.dropClientCookies {
 			// An abandoned login may have left an IdP transaction cookie.
 			clientCookies = nil
 		}
@@ -163,7 +163,7 @@ func New(upstream *url.URL, cfg Config) (*Handler, error) {
 			req.Header.Set("Cookie", strings.Join(forwardCookies, "; "))
 		}
 		req.Header.Set("X-Request-ID", requestLogFrom(req.Context()).id)
-		canonicalizeRoutingQuery(req.URL, value.target, value.queuedFrame)
+		canonicalizeRoutingQuery(req.URL, value.target)
 		removeSensitiveBoundaryHeaders(req.Header)
 	}
 	reverseProxy.Transport = measuredTransport{
@@ -266,19 +266,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	start := h.loginStart(r)
-	if start && target.New && queueNavigation(r) {
-		writeLoginQueue(observed, h.cfg.FreshLoginPath)
+	if start && queueNavigation(r) {
+		writeLoginQueue(observed, h.cfg.FreshLoginPath, targetSelector(target))
 		return
 	}
-	frame := h.cfg.LoginStartPath != "" && (start || (r.Method == http.MethodPost && r.URL.Path == h.cfg.FreshLoginPath)) &&
-		loginFrame(r)
+	frame := h.cfg.LoginStartPath != "" && loginFrame(r) &&
+		((start && queueAuthorization(r)) || (h.freshLoginForm(r) && r.URL.Query().Get("authuser") != ""))
 
 	request := &requestState{
-		queuedFrame: frame,
-		cleanStart:  frame && start && target.New,
-		state:       state,
-		target:      target,
-		logout:      logoutRequest,
+		queuedFrame:       frame,
+		dropClientCookies: frame && start && target.New,
+		state:             state,
+		target:            target,
+		logout:            logoutRequest,
 	}
 	if !logoutRequest && !target.New && state.ActiveIndex != target.Index {
 		request.state.ActiveIndex = target.Index
@@ -291,8 +291,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.proxy.ServeHTTP(observed, r.Clone(requestContext))
 }
 
+func (h *Handler) freshLoginForm(r *http.Request) bool {
+	return h.cfg.FreshLoginPath != "" && r.Method == http.MethodPost && r.URL.Path == h.cfg.FreshLoginPath
+}
+
 func (h *Handler) resolveTarget(r *http.Request, state session.State, logout bool) (session.Target, bool, error) {
-	freshForm := h.cfg.FreshLoginPath != "" && r.Method == http.MethodPost && r.URL.Path == h.cfg.FreshLoginPath
+	freshForm := h.freshLoginForm(r)
 	if freshForm || logout {
 		// Choose the default only when the caller omitted both selectors.
 		missing := session.Target{}
@@ -679,17 +683,18 @@ func removeSensitiveBoundaryHeaders(header http.Header) {
 	}
 }
 
-func canonicalizeRoutingQuery(requestURL *url.URL, target session.Target, queuedFrame bool) {
+func canonicalizeRoutingQuery(requestURL *url.URL, target session.Target) {
 	query := requestURL.Query()
-	if queuedFrame {
-		query.Del("__idmux_login_frame")
-	}
-	value := strconv.Itoa(target.Index)
-	if target.New {
-		value = "new"
-	}
-	query.Set("authuser", value)
+	query.Del("__idmux_login_frame")
+	query.Set("authuser", targetSelector(target))
 	requestURL.RawQuery = query.Encode()
+}
+
+func targetSelector(target session.Target) string {
+	if target.New {
+		return "new"
+	}
+	return strconv.Itoa(target.Index)
 }
 
 func writeSafeError(w http.ResponseWriter, status int, message string) {

@@ -22,18 +22,22 @@ func TestLoginAndLogoutRouting(t *testing.T) {
 		path    string
 		headers []string
 		index   int
+		fresh   bool
 		wantErr bool
 	}{
-		{"/form?authuser=1", nil, 1, false},
-		{"/form", []string{"1"}, 1, false},
-		{"/form?authuser=0&authuser=1", nil, 0, true},
-		{"/form", []string{"0", "1"}, 0, true},
-		{"/form?authuser=0", []string{"1"}, 0, true},
-		{"/form?authuser=2", nil, 0, true},
-		{"/logout?authuser=1", nil, 1, false},
-		{"/logout?authuser=3", nil, 0, true},
-		{"/logout?authuser=new", nil, 0, true},
-		{"/logout", nil, 0, true},
+		{"/form", nil, -1, true, false},
+		{"/form?authuser=", nil, 0, false, true},
+		{"/form", []string{""}, 0, false, true},
+		{"/form?authuser=1", nil, 1, false, false},
+		{"/form", []string{"1"}, 1, false, false},
+		{"/form?authuser=0&authuser=1", nil, 0, false, true},
+		{"/form", []string{"0", "1"}, 0, false, true},
+		{"/form?authuser=0", []string{"1"}, 0, false, true},
+		{"/form?authuser=2", nil, 0, false, true},
+		{"/logout?authuser=1", nil, 1, false, false},
+		{"/logout?authuser=3", nil, 0, false, true},
+		{"/logout?authuser=new", nil, 0, false, true},
+		{"/logout", nil, 0, false, true},
 	} {
 		req := httptest.NewRequest(http.MethodPost, test.path, nil)
 		for _, value := range test.headers {
@@ -43,7 +47,7 @@ func TestLoginAndLogoutRouting(t *testing.T) {
 		if err == nil {
 			err = validateTarget(target, state, 3)
 		}
-		if (err != nil) != test.wantErr || (err == nil && (target.New || target.Index != test.index)) {
+		if (err != nil) != test.wantErr || (err == nil && (target.New != test.fresh || target.Index != test.index)) {
 			t.Errorf("%s headers %v: target %+v, error %v", test.path, test.headers, target, err)
 		}
 	}
