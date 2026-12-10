@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"mime"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -382,7 +383,6 @@ func (h *Handler) modifyResponse(response *http.Response) error {
 	}
 	state := request.state.Clone()
 	changed := request.changed
-	success := response.StatusCode >= 200 && response.StatusCode < 400
 	if request.logout && !request.target.New && response.StatusCode == http.StatusNoContent {
 		changed = state.Remove(request.target.Index) || changed
 	}
@@ -404,7 +404,7 @@ func (h *Handler) modifyResponse(response *http.Response) error {
 			return errors.New("upstream returned an invalid IdP Set-Cookie header")
 		}
 		if request.logout {
-			if success && isDeletionCookie(parsed) && !request.target.New {
+			if !request.target.New && isDeletionCookie(parsed) && logoutCanClearSlot(response) {
 				changed = state.Remove(request.target.Index) || changed
 			}
 			continue
@@ -655,6 +655,19 @@ func parseSetCookie(raw string) (*http.Cookie, bool) {
 
 func isDeletionCookie(cookie *http.Cookie) bool {
 	return cookie.Value == "" || cookie.MaxAge < 0 || (!cookie.Expires.IsZero() && cookie.Expires.Before(time.Now()))
+}
+
+func logoutCanClearSlot(response *http.Response) bool {
+	switch response.StatusCode {
+	case http.StatusFound, http.StatusSeeOther:
+		return response.Header.Get("Location") != ""
+	case http.StatusOK:
+		// An HTML response may still ask the user to confirm logout.
+		mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
+		return err == nil && (mediaType == "application/json" || mediaType == "text/plain")
+	default:
+		return false
+	}
 }
 
 func containsCookiesDirective(values []string) bool {

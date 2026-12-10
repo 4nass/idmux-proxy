@@ -59,12 +59,18 @@ func TestLogoutKeepsSlotUntilConfirmed(t *testing.T) {
 		case "/seed":
 			w.Header().Set("Set-Cookie", "idp=first; Path=/")
 		case "/logout/confirmation":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Set-Cookie", "idp=; Max-Age=0; Path=/")
 			w.WriteHeader(http.StatusOK)
+		case "/logout/redirect":
+			w.Header().Set("Location", "/next")
+			w.WriteHeader(http.StatusFound)
 		case "/logout/error":
 			w.Header().Set("Set-Cookie", "idp=; Max-Age=0; Path=/")
 			w.WriteHeader(http.StatusBadRequest)
 		case "/logout/done":
 			w.Header().Set("Set-Cookie", "idp=; Max-Age=0; Path=/")
+			w.Header().Set("Location", "/signed-out")
 			w.WriteHeader(http.StatusFound)
 		}
 	}))
@@ -86,6 +92,7 @@ func TestLogoutKeepsSlotUntilConfirmed(t *testing.T) {
 		expired bool
 	}{
 		{"/logout/confirmation", 200, false},
+		{"/logout/redirect", 302, false},
 		{"/logout/error", 400, false},
 		{"/logout/done", 302, true},
 	} {
