@@ -75,7 +75,7 @@ jobs:
 
       - name: Validate Compose file
         env:
-          KEYCLOAK_IMAGE: example.invalid/keycloak:pinned
+          KEYCLOAK_IMAGE: example.invalid/keycloak@sha256:0000000000000000000000000000000000000000000000000000000000000000
           IDMUX_ENCRYPTION_KEY: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
         run: docker compose --file deploy/docker-compose.example.yml config --quiet
 

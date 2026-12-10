@@ -1,6 +1,6 @@
 services:
   keycloak:
-    image: ${KEYCLOAK_IMAGE:?Set KEYCLOAK_IMAGE to a pinned Keycloak image}
+    image: ${KEYCLOAK_IMAGE:?Set KEYCLOAK_IMAGE to a Keycloak image pinned by digest}
     command: start-dev
     environment:
       KC_HOSTNAME: http://localhost:9000

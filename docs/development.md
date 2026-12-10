@@ -29,12 +29,12 @@ new routing or cookie rule.
 
 ## Local containers
 
-Set a pinned Keycloak image and a generated base64 key before starting the
-example stack:
+Set a Keycloak image pinned by digest and a generated base64 key before
+starting the example stack. This is the image used by the browser test:
 
 ```text
-KEYCLOAK_IMAGE=quay.io/keycloak/keycloak:<pinned-version>
-IDMUX_ENCRYPTION_KEY=<32-byte-base64-key>
+export KEYCLOAK_IMAGE=quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+export IDMUX_ENCRYPTION_KEY="$(openssl rand -base64 32)"
 docker compose -f deploy/docker-compose.example.yml up --build
 ```
 
