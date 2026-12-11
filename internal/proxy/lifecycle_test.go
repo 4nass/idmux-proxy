@@ -46,6 +46,9 @@ func startLifecycleIDP(t *testing.T, beforeRefresh func()) *lifecycleIDP {
 			if r.URL.Path == "/large" {
 				w.Header().Add("Set-Cookie", "idp="+strings.Repeat("x", 3000)+"; Path=/")
 			}
+			if r.URL.Path == "/wide" {
+				w.Header().Add("Set-Cookie", "idp="+strings.Repeat("x", 2500)+"; Path=/")
+			}
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
@@ -181,6 +184,51 @@ func TestCookieAndSlotLimitsKeepTheLastGoodCookie(t *testing.T) {
 	res = lifecycleRequest(proxy, http.MethodGet, "/login?authuser=new", full)
 	if res.Code != http.StatusBadRequest || idp.calls.Load() != before || len(res.Header().Values("Set-Cookie")) != 0 {
 		t.Fatal("a full cookie should stop a new login before it reaches the IdP")
+	}
+}
+
+func TestCookieHeaderLimitKeepsTheLastGoodCookie(t *testing.T) {
+	idp := startLifecycleIDP(t, nil)
+	cfg := secureTestConfig()
+	cfg.SessionCookieName = strings.Repeat("s", 800)
+	h, err := New(idp.url, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	login := lifecycleRequest(h, http.MethodGet, "/login", nil)
+	cookies := login.Result().Cookies()
+	if login.Code != http.StatusNoContent || len(cookies) != 1 || cookies[0].Name != cfg.SessionCookieName {
+		t.Fatal("expected a session cookie after login")
+	}
+	first := cookies[0]
+	update := lifecycleRequest(h, http.MethodGet, "/wide", first)
+	if update.Code != http.StatusBadGateway || len(update.Header().Values("Set-Cookie")) != 0 ||
+		update.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("oversized session header must fail without writing a cookie, got %d", update.Code)
+	}
+	if check := lifecycleRequest(h, http.MethodGet, "/account", first); check.Code != http.StatusNoContent {
+		t.Fatal("the last good cookie no longer routes the account")
+	}
+}
+
+func TestRotationRejectsAmbiguousSessionCookies(t *testing.T) {
+	idp := startLifecycleIDP(t, nil)
+	oldKey, newKey := []byte("01234567890123456789012345678901"), []byte("abcdefghijklmnopqrstuvwxyz123456")
+	old := idp.replica(t, time.Hour, oldKey)
+	overlap := idp.replica(t, time.Hour, newKey, oldKey)
+	first := issuedCookie(t, lifecycleRequest(old, http.MethodGet, "/login", nil))
+	second := issuedCookie(t, lifecycleRequest(overlap, http.MethodGet, "/login", nil))
+	request := httptest.NewRequest(http.MethodGet, "/account", nil)
+	request.AddCookie(first)
+	request.AddCookie(second)
+	before := idp.calls.Load()
+	response := httptest.NewRecorder()
+	overlap.ServeHTTP(response, request)
+	cookies := response.Result().Cookies()
+	if response.Code != http.StatusBadRequest || response.Header().Get("Location") != "" ||
+		response.Header().Get("Cache-Control") != "no-store" || idp.calls.Load() != before ||
+		len(cookies) != 1 || cookies[0].Name != first.Name || cookies[0].MaxAge >= 0 {
+		t.Fatal("duplicate session cookies should be cleared without routing either one")
 	}
 }
 

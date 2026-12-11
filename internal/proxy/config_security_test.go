@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,6 +36,15 @@ func TestNewRejectsUnsafeSecurityConfiguration(t *testing.T) {
 			config: func() Config {
 				config := secureTestConfig()
 				config.IDPCookieName = "idp=invalid"
+				return config
+			}(),
+		},
+		{
+			name:     "session cookie name cannot fit in a deletion header",
+			upstream: validURL,
+			config: func() Config {
+				config := secureTestConfig()
+				config.SessionCookieName = strings.Repeat("s", 4096)
 				return config
 			}(),
 		},
