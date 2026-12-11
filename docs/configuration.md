@@ -17,10 +17,10 @@ must decode to exactly 32 bytes.
 | `IDMUX_SESSION_COOKIE_NAME` | `IDMUX_SESSION` | Encrypted browser cookie name. |
 | `IDMUX_ENCRYPTION_KEY` | one required | Active AES-256 key in base64. Use the file option in production. |
 | `IDMUX_ENCRYPTION_KEY_FILE` | empty | File containing the active base64 key. Use this with a mounted secret. |
-| `IDMUX_ENCRYPTION_KEY_PREVIOUS` | empty | Old base64 keys during rotation. |
+| `IDMUX_ENCRYPTION_KEY_PREVIOUS` | empty | Comma-separated base64 keys for reading cookies during rotation. |
 | `IDMUX_COOKIE_SECURE` | `true` | Use `Secure` on the browser cookie. |
 | `IDMUX_COOKIE_SAMESITE` | `lax` | `lax`, `strict`, or `none`. |
-| `IDMUX_SESSION_TTL` | `12h` | Maximum age of session state. |
+| `IDMUX_SESSION_TTL` | `12h` | Absolute lifetime of the whole cookie, in whole seconds (at least 1s). |
 | `IDMUX_MAX_SESSIONS` | `8` | Maximum number of session slots, from 1 to 32. |
 | `IDMUX_MAX_REQUEST_BODY_BYTES` | `1048576` | Maximum request body size, from 1 byte to 1 GiB. |
 | `IDMUX_UPSTREAM_TIMEOUT` | `45s` | Maximum time for one request to the IdP, from 1 second to 5 minutes. |
@@ -53,7 +53,6 @@ names.
 
 ## Key rotation
 
-Put the new key in `IDMUX_ENCRYPTION_KEY` or its mounted file, and put the old
-key in `IDMUX_ENCRYPTION_KEY_PREVIOUS`. Set only one active key source. Run all
-replicas with the same key list. Remove the old key after all old cookies have
-expired.
+Use the [key rotation runbook](operations.md#key-rotation) before changing
+keys on a live deployment. See the [cookie lifecycle](session-lifecycle.md)
+for the replay window, size limits, and what happens when a key is removed.

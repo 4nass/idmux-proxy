@@ -15,6 +15,10 @@ import (
 
 const defaultCookieBytes = 3800
 
+const clockRetryWindow = 5 * time.Second
+
+var ErrCookieNotYetValid = errors.New("session cookie is not valid yet")
+
 type Sealer struct {
 	active       cipher.AEAD
 	readers      []cipher.AEAD
@@ -49,8 +53,21 @@ func NewSealer(keys ...[]byte) (*Sealer, error) {
 	}, nil
 }
 
-func (s *Sealer) Seal(state State) (string, error) {
-	if err := state.Validate(0, time.Now()); err != nil {
+func validateCookieState(state State, maxSessions int, now time.Time) error {
+	if state.IssuedAt <= 0 || state.IssuedAt > now.Add(clockRetryWindow).Unix() || state.ExpiresAt <= state.IssuedAt {
+		return errors.New("session cookie has an invalid lifetime")
+	}
+	if err := state.Validate(maxSessions, now); err != nil {
+		return err
+	}
+	if state.IssuedAt > now.Unix() {
+		return ErrCookieNotYetValid
+	}
+	return nil
+}
+
+func (s *Sealer) Seal(state State, now time.Time) (string, error) {
+	if err := validateCookieState(state, 0, now); err != nil {
 		return "", fmt.Errorf("validate state before sealing: %w", err)
 	}
 	plaintext, err := json.Marshal(state)
@@ -69,7 +86,7 @@ func (s *Sealer) Seal(state State) (string, error) {
 	return value, nil
 }
 
-func (s *Sealer) Open(value string, maxSessions int) (State, error) {
+func (s *Sealer) Open(value string, maxSessions int, ttl time.Duration, now time.Time) (State, error) {
 	if value == "" || len(value) > s.maxCookieLen {
 		return State{}, errors.New("session cookie has an invalid size")
 	}
@@ -97,7 +114,9 @@ func (s *Sealer) Open(value string, maxSessions int) (State, error) {
 		if err := decoder.Decode(&trailing); err != io.EOF {
 			return State{}, errors.New("session cookie payload has trailing data")
 		}
-		if err := state.Validate(maxSessions, time.Now()); err != nil {
+		// A shorter local policy applies to cookies issued before a rollout.
+		state.ExpiresAt = min(state.ExpiresAt, time.Unix(state.IssuedAt, 0).Add(ttl).Unix())
+		if err := validateCookieState(state, maxSessions, now); err != nil {
 			return State{}, fmt.Errorf("validate session cookie: %w", err)
 		}
 		return state, nil

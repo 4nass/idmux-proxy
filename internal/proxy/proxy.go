@@ -44,7 +44,16 @@ type Handler struct {
 	proxy   *httputil.ReverseProxy
 	logger  *slog.Logger
 	metrics *proxyMetrics
+	now     func() time.Time
 }
+
+// Limit the full Set-Cookie value, including the cookie's name and attributes.
+const maxSessionCookieHeaderBytes = 4096
+
+var (
+	errExpiredInFlight        = errors.New("session expired during the upstream request")
+	errMultipleSessionCookies = errors.New("more than one session cookie")
+)
 
 type requestState struct {
 	state             session.State
@@ -103,11 +112,8 @@ func New(upstream *url.URL, cfg Config) (*Handler, error) {
 			return nil, errors.New("login paths must be absolute URL paths without encoding or a query")
 		}
 	}
-	if cfg.MaxSessions < 1 {
-		return nil, errors.New("maximum session count must be positive")
-	}
-	if cfg.SessionTTL <= 0 {
-		return nil, errors.New("session lifetime must be positive")
+	if err := session.ValidateLimits(cfg.SessionTTL, cfg.MaxSessions); err != nil {
+		return nil, err
 	}
 	if cfg.UpstreamTimeout == 0 {
 		cfg.UpstreamTimeout = config.DefaultUpstreamTimeout
@@ -130,7 +136,10 @@ func New(upstream *url.URL, cfg Config) (*Handler, error) {
 		logger = slog.Default()
 	}
 
-	h := &Handler{cfg: cfg, sealer: sealer, logger: logger, metrics: &proxyMetrics{}}
+	h := &Handler{cfg: cfg, sealer: sealer, logger: logger, metrics: &proxyMetrics{}, now: time.Now}
+	if len(h.expireCookie().String()) > maxSessionCookieHeaderBytes {
+		return nil, errors.New("session cookie name is too long to clear the cookie")
+	}
 	// ReverseProxy may put raw transport error text in its own logs. Only
 	// emit the safe, request-scoped events below and in the measured transport.
 	reverseProxy := &httputil.ReverseProxy{ErrorLog: log.New(io.Discard, "", 0)}
@@ -172,6 +181,14 @@ func New(upstream *url.URL, cfg Config) (*Handler, error) {
 	}
 	reverseProxy.ModifyResponse = h.modifyResponse
 	reverseProxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		if errors.Is(err, errExpiredInFlight) {
+			writeSafeError(w, http.StatusConflict, "session expired during this request")
+			return
+		}
+		if errors.Is(err, session.ErrCookieNotYetValid) {
+			writeSafeError(w, http.StatusServiceUnavailable, "session clock is not ready")
+			return
+		}
 		var maxBytesError *http.MaxBytesError
 		if errors.As(err, &maxBytesError) {
 			writeSafeError(w, http.StatusRequestEntityTooLarge, "request body is too large")
@@ -247,7 +264,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	state, err := h.readState(r)
 	if err != nil {
-		h.invalidCookieResponse(observed, r)
+		h.cookieErrorResponse(observed, r, err)
 		return
 	}
 
@@ -328,16 +345,16 @@ func (h *Handler) resolveTarget(r *http.Request, state session.State, logout boo
 }
 
 func (h *Handler) readState(r *http.Request) (session.State, error) {
-	cookie, err := r.Cookie(h.cfg.SessionCookieName)
-	if errors.Is(err, http.ErrNoCookie) {
+	cookies := r.CookiesNamed(h.cfg.SessionCookieName)
+	if len(cookies) == 0 {
 		return session.NewState(), nil
 	}
-	if err != nil {
+	if len(cookies) != 1 {
 		h.metrics.invalidCookies.Add(1)
-		return session.State{}, err
+		return session.State{}, errMultipleSessionCookies
 	}
-	state, err := h.sealer.Open(cookie.Value, h.cfg.MaxSessions)
-	if err != nil {
+	state, err := h.sealer.Open(cookies[0].Value, h.cfg.MaxSessions, h.cfg.SessionTTL, h.now())
+	if err != nil && !errors.Is(err, session.ErrCookieNotYetValid) {
 		h.metrics.invalidCookies.Add(1)
 	}
 	return state, err
@@ -429,21 +446,34 @@ func (h *Handler) modifyResponse(response *http.Response) error {
 	}
 
 	removeSensitiveResponseHeaders(response.Header)
+	if changed || !request.target.New || len(outgoing) > 0 {
+		response.Header.Set("Cache-Control", "no-store")
+	}
 	if containsCookiesDirective(response.Header.Values("Clear-Site-Data")) {
 		response.Header.Del("Clear-Site-Data")
 	}
 	if changed {
+		now := h.now()
+		if state.ExpiresAt != 0 && state.ExpiresAt <= now.Unix() {
+			// A newer login may already own this browser cookie.
+			return errExpiredInFlight
+		}
 		if state.ActiveCount() == 0 {
 			outgoing = append(outgoing, h.expireCookie().String())
 		} else {
-			now := time.Now()
-			state.IssuedAt = now.Unix()
-			state.ExpiresAt = now.Add(h.cfg.SessionTTL).Unix()
-			value, err := h.sealer.Seal(state)
+			if state.IssuedAt == 0 {
+				state.IssuedAt = now.Unix()
+				state.ExpiresAt = now.Add(h.cfg.SessionTTL).Unix()
+			}
+			value, err := h.sealer.Seal(state, now)
 			if err != nil {
 				return fmt.Errorf("seal session state: %w", err)
 			}
-			outgoing = append(outgoing, h.sessionCookie(value, now).String())
+			cookie := h.sessionCookie(value, state.ExpiresAt, now).String()
+			if len(cookie) > maxSessionCookieHeaderBytes {
+				return errors.New("session cookie exceeds the Set-Cookie size limit")
+			}
+			outgoing = append(outgoing, cookie)
 		}
 	}
 	response.Header.Del("Set-Cookie")
@@ -512,7 +542,7 @@ func (h *Handler) serveSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	state, err := h.readState(r)
 	if err != nil {
-		h.invalidCookieResponse(w, r)
+		h.cookieErrorResponse(w, r, err)
 		return
 	}
 	type publicEntry struct {
@@ -566,29 +596,41 @@ func (h *Handler) allowedOrigin(r *http.Request) bool {
 	return true
 }
 
-func (h *Handler) invalidCookieResponse(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) cookieErrorResponse(w http.ResponseWriter, r *http.Request, err error) {
 	fields := requestLogFrom(r.Context())
+	if errors.Is(err, session.ErrCookieNotYetValid) {
+		h.logger.Warn("session clock is behind",
+			"event", "session_clock_behind",
+			"request_id", fields.id,
+			"path", fields.path)
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			w.Header().Set("Retry-After", "1")
+		}
+		writeSafeError(w, http.StatusServiceUnavailable, "session clock is not ready")
+		return
+	}
 	h.logger.Warn("invalid session cookie",
 		"event", "invalid_cookie",
 		"request_id", fields.id,
 		"path", fields.path)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Add("Set-Cookie", h.expireCookie().String())
+	if errors.Is(err, errMultipleSessionCookies) {
+		http.Error(w, "more than one session cookie; clear the cookies for this site", http.StatusBadRequest)
+		return
+	}
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		query := r.URL.Query()
 		query.Set("authuser", "new")
-		location := &url.URL{
-			Path:     r.URL.Path,
-			RawPath:  r.URL.RawPath,
-			RawQuery: query.Encode(),
-		}
-		http.Redirect(w, r, location.String(), http.StatusSeeOther)
+		// A query-only reference keeps the original origin and path.
+		w.Header().Set("Location", "?"+query.Encode())
+		w.WriteHeader(http.StatusSeeOther)
 		return
 	}
 	http.Error(w, "invalid session cookie", http.StatusBadRequest)
 }
 
-func (h *Handler) sessionCookie(value string, now time.Time) *http.Cookie {
+func (h *Handler) sessionCookie(value string, expiresAt int64, now time.Time) *http.Cookie {
 	cookie := &http.Cookie{ // #nosec G124 -- CookieSecure is disabled only for development over plain HTTP; production config rejects it.
 		Name:     h.cfg.SessionCookieName,
 		Value:    value,
@@ -596,8 +638,8 @@ func (h *Handler) sessionCookie(value string, now time.Time) *http.Cookie {
 		HttpOnly: true,
 		Secure:   true,
 		SameSite: http.SameSiteLaxMode,
-		Expires:  now.Add(h.cfg.SessionTTL),
-		MaxAge:   int(h.cfg.SessionTTL.Seconds()),
+		Expires:  time.Unix(expiresAt, 0).UTC(),
+		MaxAge:   int(expiresAt - now.Unix()),
 	}
 	if !h.cfg.CookieSecure {
 		cookie.Secure = false

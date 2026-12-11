@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/4nass/idmux-proxy/internal/session"
 )
 
 const (
@@ -82,12 +84,15 @@ func Load() (Config, error) {
 		return Config{}, errors.New("IDMUX_COOKIE_SAMESITE=none requires IDMUX_COOKIE_SECURE=true")
 	}
 	ttl, err := time.ParseDuration(readString("IDMUX_SESSION_TTL", "12h"))
-	if err != nil || ttl <= 0 {
-		return Config{}, errors.New("IDMUX_SESSION_TTL must be a positive duration")
+	if err != nil {
+		return Config{}, errors.New("IDMUX_SESSION_TTL must be a duration such as 30m")
 	}
 	maxSessions, err := readInt("IDMUX_MAX_SESSIONS", 8)
-	if err != nil || maxSessions < 1 || maxSessions > 32 {
-		return Config{}, errors.New("IDMUX_MAX_SESSIONS must be between 1 and 32")
+	if err != nil {
+		return Config{}, err
+	}
+	if err := session.ValidateLimits(ttl, maxSessions); err != nil {
+		return Config{}, err
 	}
 	maxRequestBody, err := readInt64("IDMUX_MAX_REQUEST_BODY_BYTES", DefaultMaxRequestBodyBytes)
 	if err != nil || maxRequestBody < 1 || maxRequestBody > MaxRequestBodyBytes {
