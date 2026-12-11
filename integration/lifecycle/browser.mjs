@@ -43,6 +43,8 @@ async function rotation() {
   const deadline = await expires(login);
   assert.ok(deadline);
   assert.equal(await expires(refresh), deadline);
+  await visit(page, '/prepared/account', 'Demo account');
+  assert.ok((await session(page))?.value === next.value, 'prepared replica rewrote the new cookie');
   await visit(page, '/current/account', 'Demo account');
   await page.close();
 }

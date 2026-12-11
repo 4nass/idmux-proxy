@@ -40,6 +40,7 @@ func TestSessionLifecycleInChromium(t *testing.T) {
 		ttl  time.Duration
 	}{
 		{"/old", [][]byte{oldKey}, time.Minute},
+		{"/prepared", [][]byte{oldKey, newKey}, time.Minute},
 		{"/overlap", [][]byte{newKey, oldKey}, time.Hour},
 		{"/current", [][]byte{newKey}, time.Hour},
 		{"/short", [][]byte{oldKey}, 3 * time.Second},

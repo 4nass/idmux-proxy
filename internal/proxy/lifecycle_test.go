@@ -117,6 +117,42 @@ func TestRotationKeepsSessionAndOriginalDeadline(t *testing.T) {
 	}
 }
 
+func TestAddingAndSwitchingSlotsKeepsTheCookieDeadline(t *testing.T) {
+	idp := startLifecycleIDP(t, nil)
+	cfg := secureTestConfig()
+	cfg.LogoutPathPrefix = "/logout"
+	h, err := New(idp.url, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1800000000, 0)
+	h.now = func() time.Time { return now }
+	first := issuedCookie(t, lifecycleRequest(h, http.MethodGet, "/login?authuser=new", nil))
+
+	now = now.Add(10 * time.Minute)
+	second := issuedCookie(t, lifecycleRequest(h, http.MethodGet, "/login?authuser=new", first))
+	if !second.Expires.Equal(first.Expires) || second.MaxAge != 50*60 {
+		t.Fatal("adding a slot changed the original deadline")
+	}
+	now = now.Add(10 * time.Minute)
+	switched := issuedCookie(t, lifecycleRequest(h, http.MethodGet, "/account?authuser=0", second))
+	if !switched.Expires.Equal(first.Expires) || switched.MaxAge != 40*60 {
+		t.Fatal("switching accounts changed the original deadline")
+	}
+
+	remaining := issuedCookie(t, lifecycleRequest(h, http.MethodGet, "/logout?authuser=1", switched))
+	last := lifecycleRequest(h, http.MethodGet, "/logout?authuser=0", remaining)
+	cookies := last.Result().Cookies()
+	if last.Code != http.StatusNoContent || len(cookies) != 1 || cookies[0].MaxAge >= 0 {
+		t.Fatal("logging out the last slot did not clear the cookie")
+	}
+	now = now.Add(5 * time.Minute)
+	fresh := issuedCookie(t, lifecycleRequest(h, http.MethodGet, "/login?authuser=new", nil))
+	if !fresh.Expires.Equal(now.Add(cfg.SessionTTL)) || !fresh.Expires.After(first.Expires) {
+		t.Fatal("the first login after logout did not start a fresh deadline")
+	}
+}
+
 func TestExpiredAndRetiredCookiesAreClearedBeforeRouting(t *testing.T) {
 	idp := startLifecycleIDP(t, nil)
 	key := []byte("01234567890123456789012345678901")

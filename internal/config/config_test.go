@@ -89,6 +89,30 @@ func TestLoadAcceptsConfiguredRequestBodyLimit(t *testing.T) {
 	}
 }
 
+func TestLoadChecksSessionLimits(t *testing.T) {
+	for _, tc := range []struct {
+		ttl   string
+		slots string
+		ok    bool
+	}{
+		{"1s", "1", true},
+		{"12h", "32", true},
+		{"500ms", "8", false},
+		{"1500ms", "8", false},
+		{"12h", "0", false},
+		{"12h", "33", false},
+	} {
+		t.Run(tc.ttl+"-"+tc.slots, func(t *testing.T) {
+			setValidConfigEnvironment(t)
+			t.Setenv("IDMUX_SESSION_TTL", tc.ttl)
+			t.Setenv("IDMUX_MAX_SESSIONS", tc.slots)
+			if _, err := Load(); (err == nil) != tc.ok {
+				t.Fatalf("unexpected result for TTL %s and %s slots: %v", tc.ttl, tc.slots, err)
+			}
+		})
+	}
+}
+
 func TestReadKeysFromFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "idmux-key")
 	key := base64.StdEncoding.EncodeToString([]byte("01234567890123456789012345678901"))
@@ -127,6 +151,8 @@ func setValidConfigEnvironment(t *testing.T) {
 	t.Setenv("IDMUX_COOKIE_SAMESITE", "lax")
 	t.Setenv("IDMUX_SESSION_TTL", "12h")
 	t.Setenv("IDMUX_MAX_SESSIONS", "8")
+	t.Setenv("IDMUX_ENCRYPTION_KEY_PREVIOUS", "")
+	t.Setenv("IDMUX_MAX_REQUEST_BODY_BYTES", "")
 	t.Setenv("IDMUX_UPSTREAM_TIMEOUT", "")
 }
 
