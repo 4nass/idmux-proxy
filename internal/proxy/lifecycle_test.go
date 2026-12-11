@@ -24,6 +24,11 @@ func startLifecycleIDP(t *testing.T, beforeRefresh func()) *lifecycleIDP {
 		switch r.URL.Path {
 		case "/login":
 			w.Header().Add("Set-Cookie", "idp=test-account; Path=/")
+		case "/start":
+			http.SetCookie(w, &http.Cookie{
+				Name: "login_state", Value: "test-transaction", Path: "/",
+				Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode,
+			})
 		case "/public":
 			// A public resource that does not read or write a session.
 		default:
@@ -192,6 +197,13 @@ func TestCachePolicyForSessionResponses(t *testing.T) {
 		if res.Header().Get("Cache-Control") != "no-store" {
 			t.Error("session responses must not be stored")
 		}
+	}
+	start := lifecycleRequest(proxy, http.MethodGet, "/start?authuser=new", nil)
+	if cookies := start.Result().Cookies(); len(cookies) != 1 || cookies[0].Name != "login_state" {
+		t.Fatal("expected the IdP login transaction cookie to be forwarded")
+	}
+	if start.Header().Get("Cache-Control") != "no-store" {
+		t.Error("a response that sets a login transaction cookie must not be stored")
 	}
 	public := lifecycleRequest(proxy, http.MethodGet, "/public", nil)
 	if public.Code != http.StatusNoContent || public.Header().Get("Cache-Control") != "public, max-age=600" {
