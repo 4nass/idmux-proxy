@@ -1,3 +1,7 @@
+---
+title: Session cookie lifecycle
+---
+
 # Session cookie lifecycle
 
 ## When does the cookie expire?
@@ -9,6 +13,10 @@ accounts, refreshing the native IdP cookie, or changing the encryption key
 does not restart the clock. A slot added just before expiry is short-lived.
 After the last slot is removed, the next new login starts a new clock.
 
+Use a TTL of at least one second, in whole seconds. Before upgrading,
+replace any fractional TTL with a supported value that fits your policy.
+A fractional TTL now prevents the proxy from starting.
+
 The proxy checks the deadline before routing a request. At or after the
 deadline it clears the cookie. A shorter configured TTL also applies to old
 cookies, measured from their issue time. A longer TTL does not extend a
@@ -17,6 +25,10 @@ replica. A cookie is never accepted before its issue time. If an otherwise
 valid cookie is up to five seconds ahead, the reader returns 503 without
 forwarding the request or deleting the cookie. GET and HEAD include
 `Retry-After: 1`. A larger difference follows normal invalid-cookie recovery.
+The five-second retry window is not a bound on clock drift. In real time a
+slow reader can accept a cookie for up to the configured TTL plus the reader's
+lag behind the writer. Monitor clock offsets and keep out-of-sync replicas
+out of traffic.
 
 Lowering the TTL does not change copies already held by browsers. If a
 replica later raises its TTL, an unchanged copy can work again until its
@@ -38,22 +50,33 @@ are not sent twice. Both responses clear the composite cookie and use
 login; the proxy does not force a password prompt. Health and readiness
 probes do not use cookies.
 
+If a request has more than one composite cookie, the proxy returns 400 and
+clears its root cookie without choosing a session or redirecting. If a browser
+keeps a second copy under another scope, clear the site cookies before retrying.
+
 A request can reach the IdP just before expiry. If its response would change
 the cookie after the deadline, the proxy returns 409 without a redirect or
 `Set-Cookie`. A late response must not erase a newer login in another tab.
 The IdP may already have processed the request. Do not retry a form blindly.
 
+Cleanup of a cookie that was already invalid when the request arrived is
+different. If another tab signs in before that cleanup response reaches the
+browser, the browser can apply the deletion to the newer cookie. IdMux is
+stateless and cannot tell the browser to delete only a particular value.
+Finish recovery before starting another sign-in if this happens.
+
 The proxy sends `Cache-Control: no-store` when a response uses a selected
-session or sets or clears the composite cookie. Do not configure an edge
-cache to override this rule.
+session or sets or clears a cookie. This includes IdP login transaction cookies.
+Do not configure an edge cache to override this rule.
 
 ## How much fits?
 
 - `IDMUX_MAX_SESSIONS` defaults to 8 and accepts 1 to 32. Empty slots can
   be reused. Starting another login at the configured limit returns 400.
-- The encrypted, base64url-encoded **value** must fit in 3,800 bytes. This
-  excludes the cookie name and attributes. Long IdP cookies can hit this
-  limit before the slot limit. IdMux does not split cookies or evict accounts.
+- The encrypted, base64url-encoded **value** must fit in 3,800 bytes. The
+  full `Set-Cookie` value, including the name and attributes, must also
+  fit in 4,096 bytes. Long cookie names or IdP cookies reduce how much
+  fits before the slot limit. IdMux does not split cookies or evict accounts.
 - An oversized incoming value is rejected and cleared. If a new state is too
   large to write, the proxy returns 502 without replacing the last good cookie
   or sending the native identity cookie to the browser. An IdP operation may
@@ -64,7 +87,8 @@ cache to override this rule.
 Treat the composite cookie as a bearer credential for every slot it contains.
 Encryption hides its contents; it does not tell the proxy which copy is the
 latest. A copy can still select a slot up to the original deadline if its key
-is accepted and the IdP still honors that session. A browser logout or cookie
+is accepted and the IdP still honors that session. The deadline uses the
+reader's clock. A browser logout or cookie
 deletion cannot erase other copies. Revoke the session at the IdP if access
 must stop now. Check the IdP's separate policy for already issued tokens.
 
@@ -86,8 +110,9 @@ go test -race -tags=browser -count=1 -timeout=90s ./integration/lifecycle
 ```
 
 The test starts the Go proxy and a test IdP on loopback. Chromium visits one
-HTTPS origin through three stages: the old key, both keys, and the new key
-alone. It checks that the account still works and its deadline has not moved.
+HTTPS origin through replicas with the old key, both key orders, and the new
+key alone. It checks that replica changes keep the account and do not move
+its deadline.
 It also checks that a retired key or a shorter proxy TTL clears only the
 session cookie, and that Chromium drops a short-lived cookie on its own.
 

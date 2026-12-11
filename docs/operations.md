@@ -33,6 +33,10 @@ Set the active key with either `IDMUX_ENCRYPTION_KEY` or a mounted file at
 
 Monitor clock offset before and during rollout. If a replica reports
 `session clock is behind`, check its time source and the writers' clocks.
+Use a shared, monitored time source. Set an alert and drain replicas that
+exceed your clock offset budget. For example, keeping each replica within
+one second of a trusted source bounds the difference between two replicas
+to two seconds. Allow for that lag when setting the TTL and retiring a key.
 Restarting the proxy or changing keys does not fix clock drift.
 
 | Step | Active key (`IDMUX_ENCRYPTION_KEY`) | Read keys (`IDMUX_ENCRYPTION_KEY_PREVIOUS`) |
@@ -47,7 +51,8 @@ Restarting the proxy or changing keys does not fix clock drift.
 2. Switch the active key to B and keep A as a read key. Check a test account
    on two replicas. A cookie issued with A should still route to the same
    account. After a session change, the new cookie should work on a B-only
-   canary. Do not print or log cookie values during these checks.
+   canary. Keep the B-only canary out of normal traffic until A is retired.
+   Do not print or log cookie values during these checks.
 3. Record when the **last A writer** stopped. Keep A for at least the longest
    TTL it issued, plus the allowed clock difference between replicas. If a
    rollback writes with A again, restart the wait.
@@ -57,6 +62,13 @@ Restarting the proxy or changing keys does not fix clock drift.
 
 During a normal rollback, keep both keys readable while either writer can
 still serve traffic. Never roll back to A alone after B has written cookies.
+
+On Kubernetes, set `IDMUX_ENCRYPTION_KEY_PREVIOUS` from a Secret using
+`secretKeyRef`. Roll out new pods at each step; changing the mounted file
+does not reload keys in running pods. With Docker Compose, use a local
+override that passes `IDMUX_ENCRYPTION_KEY_PREVIOUS` from your secret manager
+and recreate the IdMux container for each step. Do not put key values in the
+override or print the resolved Compose config with secrets set.
 
 If A may be compromised, skip the grace period. Switch to B and remove A
 from every serving replica, draining any replica that still accepts A. Expect

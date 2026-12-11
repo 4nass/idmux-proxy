@@ -20,3 +20,4 @@ exclude:
   - devops-and-operations.md
   - operations.md
   - security-invariants.md
+  - session-lifecycle.md

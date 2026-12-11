@@ -53,6 +53,8 @@ It also exposes `idmux_request_duration_seconds` and
 `idmux_upstream_duration_seconds` histograms. An upstream error is a network
 or response-processing failure, a failed body read, or an upstream HTTP status
 of 500 or higher. One request can add at most one upstream error.
+Local cookie policy responses, such as a late session write or a clock
+check, do not count as upstream errors.
 Upstream duration measures time until the IdP response headers arrive.
 Request duration includes proxying the response to the browser.
 Fallback counts requests with invalid routing input or a missing target slot
