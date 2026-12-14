@@ -50,7 +50,7 @@ func FuzzResolveTargetDoesNotPanic(f *testing.F) {
 	f.Add("authuser=new&authuser=0", "1")
 	f.Add("%zz", "new")
 
-	f.Fuzz(func(_ *testing.T, query, header string) {
+	f.Fuzz(func(t *testing.T, query, header string) {
 		request := &http.Request{
 			URL:    &url.URL{RawQuery: query},
 			Header: make(http.Header),
@@ -61,6 +61,12 @@ func FuzzResolveTargetDoesNotPanic(f *testing.F) {
 				request.Header.Add("X-Auth-User-Index", header)
 			}
 		}
-		_, _ = ResolveTarget(request)
+		target, err := ResolveTarget(request)
+		if header != "" && len(header)%2 == 0 && err == nil {
+			t.Fatal("selector parser accepted a repeated header")
+		}
+		if err == nil && ((target.New && target.Index != -1) || (!target.New && target.Index < 0)) {
+			t.Fatal("selector parser returned an invalid target")
+		}
 	})
 }

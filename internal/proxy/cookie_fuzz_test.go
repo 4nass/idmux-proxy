@@ -17,7 +17,28 @@ func FuzzParseSetCookieDoesNotPanic(f *testing.F) {
 	f.Fuzz(func(t *testing.T, raw string) {
 		cookie, ok := parseSetCookie(raw)
 		if ok && (cookie == nil || cookie.Name == "") {
-			t.Fatalf("parser accepted a cookie without a name: %#v", cookie)
+			t.Fatal("parser accepted a cookie without a name")
+		}
+	})
+}
+
+func FuzzResponseBoundaryHeaders(f *testing.F) {
+	f.Add("notice", "fixture", false)
+	f.Add("request", "", true)
+	f.Fuzz(func(t *testing.T, suffix, value string, upper bool) {
+		name := "x-idmux-internal-" + suffix
+		if upper {
+			name = strings.ToUpper(name)
+		}
+		headers := http.Header{
+			name:                {value},
+			"X-Auth-User-Index": {value},
+			"X-Forwarded-Proto": {value},
+			"Content-Type":      {"text/plain"},
+		}
+		removeSensitiveResponseHeaders(headers)
+		if len(headers) != 1 || headers.Get("Content-Type") != "text/plain" {
+			t.Fatal("response filtering did not keep only the public header")
 		}
 	})
 }
