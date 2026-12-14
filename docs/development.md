@@ -16,6 +16,10 @@ golangci-lint run --timeout=5m
 The repository uses the version 2 format in `.golangci.yml`. The configuration
 enables security checks through `gosec` and keeps the default static checks.
 
+Run `bash integration/assurance/run.sh` for the local concurrency, fuzz,
+recovery, and load checks. See the [assurance report](assurance.md) for what
+the test covers and how to read the performance results.
+
 ## Local configuration
 
 Copy `.env.example`, create a random 32-byte base64 key, and set the upstream

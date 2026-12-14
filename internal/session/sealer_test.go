@@ -68,18 +68,31 @@ func TestSealerReadsPreviousKeyDuringRotation(t *testing.T) {
 }
 
 func FuzzSealerOpenDoesNotPanic(f *testing.F) {
+	sealer, err := NewSealer([]byte("01234567890123456789012345678901"))
+	if err != nil {
+		f.Fatal(err)
+	}
+	now := time.Unix(1_800_000_000, 0)
+	state := NewState()
+	if _, err := state.Add("fixture-session", 8); err != nil {
+		f.Fatal(err)
+	}
+	state.IssuedAt = now.Unix()
+	state.ExpiresAt = now.Add(time.Hour).Unix()
+	sealed, err := sealer.Seal(state, now)
+	if err != nil {
+		f.Fatal(err)
+	}
 	f.Add("invalid")
+	f.Add(sealed)
 	f.Fuzz(func(t *testing.T, value string) {
-		sealer, err := NewSealer([]byte("01234567890123456789012345678901"))
-		if err != nil {
-			t.Fatal(err)
+		opened, err := sealer.Open(value, 8, time.Hour, now)
+		if value == sealed && err != nil {
+			t.Fatal("the valid seed did not open")
 		}
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				t.Fatalf("sealer panicked: %v", recovered)
-			}
-		}()
-		_, _ = sealer.Open(value, 8, time.Hour, time.Now())
+		if err == nil && (opened.ActiveCount() != 1 || opened.ExpiresAt != state.ExpiresAt) {
+			t.Fatal("decoded session does not match the fixture")
+		}
 	})
 }
 
