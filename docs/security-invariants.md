@@ -13,8 +13,9 @@ errors, key rotation, and concurrent requests.
 - AES-256-GCM authenticates and encrypts the complete client state.
 - Every encryption uses a fresh random nonce.
 - The encryption key is never logged, returned in a header, or exposed in a metric.
-- Every proxy-issued session cookie is `HttpOnly`, `Secure`, `SameSite=Lax` or
-  `Strict`, and `Path=/`.
+- Every proxy-issued session cookie is `HttpOnly` and has `Path=/`.
+  Production requires `Secure` and defaults to `SameSite=Lax`.
+  `SameSite=None` is an explicit setting and always requires `Secure`.
 - Previous encryption keys may decrypt old cookies during planned rotation.
 - Only the active key writes cookies. No state change can extend the original
   deadline. The proxy rejects expired cookies and cookies with retired keys

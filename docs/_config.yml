@@ -12,6 +12,7 @@ defaults:
       layout: default
 exclude:
   - architecture.md
+  - assurance.md
   - configuration.md
   - contributing.md
   - development.md
